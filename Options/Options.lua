@@ -995,11 +995,18 @@ return end
     local function rangeXY( info, notif )
         local tab = getOptionTable( info, notif )
 
-        local resolution = GetCVar( "gxWindowedResolution" ) or "1280x720"
+        if not ( tab and tab.args and tab.args.x and tab.args.y ) then return end
+
+        -- Midnight: gxWindowedResolution may be absent or not in WxH form;
+        -- fall back to the UI size so the slider bounds always exist.
+        local resolution = GetCVar( "gxWindowedResolution" ) or ""
         local width, height = resolution:match( "(%d+)x(%d+)" )
 
-        width = tonumber( width )
-        height = tonumber( height )
+        width = tonumber( width ) or floor( UIParent and UIParent:GetWidth() or 1280 )
+        height = tonumber( height ) or floor( UIParent and UIParent:GetHeight() or 720 )
+
+        if width < 1 then width = 1280 end
+        if height < 1 then height = 720 end
 
         tab.args.x.min = -1 * width
         tab.args.x.max = width
@@ -1269,12 +1276,18 @@ return end
     local function newDisplayOption( db, name, data, pos )
         name = tostring( name )
 
+        local function labeled( atlas, text )
+            local icon = AtlasToString( atlas )
+            if icon ~= "" and icon ~= atlas then return icon .. " " .. text end
+            return text
+        end
+
         local fancyName
 
-        if name == "Multi" then fancyName = AtlasToString( "auctionhouse-icon-favorite" ) .. " Multiple"
-        elseif name == "Defensives" then fancyName = AtlasToString( "nameplates-InterruptShield" ) .. " Defensives"
-        elseif name == "Interrupts" then fancyName = AtlasToString( "voicechat-icon-speaker-mute" ) .. " Interrupts"
-        elseif name == "Cooldowns" then fancyName = AtlasToString( "chromietime-32x32" ) .. " Cooldowns"
+        if name == "Multi" then fancyName = labeled( "auctionhouse-icon-favorite", "Multiple" )
+        elseif name == "Defensives" then fancyName = labeled( "nameplates-InterruptShield", "Defensives" )
+        elseif name == "Interrupts" then fancyName = labeled( "voicechat-icon-speaker-mute", "Interrupts" )
+        elseif name == "Cooldowns" then fancyName = labeled( "chromietime-32x32", "Cooldowns" )
         else fancyName = name end
 
         local option = {
@@ -1567,19 +1580,6 @@ return "Position" end,
                                         order = 3
                                     },
 
-                                    zoom = {
-                                        type = "range",
-                                        name = "Icon Zoom",
-                                        desc = "Select the zoom percentage for the icon textures in this display. (Roughly 30% will trim off the default Blizzard borders.)",
-                                        min = 0,
-                                        softMax = 100,
-                                        max = 200,
-                                        step = 1,
-
-                                        width = 1.49,
-                                        order = 4,
-                                    },
-
                                     keepAspectRatio = {
                                         type = "toggle",
                                         name = "Keep Aspect Ratio",
@@ -1590,6 +1590,26 @@ return "Position" end,
                                         end,
                                         width = 1.49,
                                         order = 5,
+                                    },
+                                },
+                            },
+
+                            iconAppearance = {
+                                type = "group",
+                                name = "Icon Appearance",
+                                inline = true,
+                                order = 16,
+                                args = {
+                                    zoom = {
+                                        type = "range",
+                                        name = "Icon Zoom",
+                                        desc = "Select the zoom percentage for icon textures in this display. Applies to both primary and queued icons. (Roughly 30% will trim off the default Blizzard borders.)",
+                                        min = 0,
+                                        softMax = 100,
+                                        max = 200,
+                                        step = 1,
+                                        width = 1.49,
+                                        order = 1,
                                     },
                                 },
                             },
@@ -2977,7 +2997,7 @@ return "Position" end,
 
                                     zoom = {
                                         type = "range",
-                                        name = "Icon Zoom",
+                                        name = "Indicator Zoom",
                                         desc = "Select the zoom percentage for indicator icon textures. (Roughly 30% will trim off the default Blizzard borders.)",
                                         min = 0,
                                         softMax = 100,

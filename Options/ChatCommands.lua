@@ -29,6 +29,116 @@ function Hekili:countPriorities()
     return priorities
 end
 
+-- Copyable error log window (BugSack-style): a scrollable, selectable
+-- multi-line edit box so errors can be copied into a bug report.
+local errorWindow
+
+local function GetErrorText()
+    local lines = {}
+    local keys = Hekili.ErrorKeys
+
+    if keys and #keys > 0 then
+        for i, key in ipairs( keys ) do
+            local entry = Hekili.ErrorDB[ key ]
+            lines[ #lines + 1 ] = format( "[%s] (x%d)\n%s\n",
+                tostring( entry and entry.last or "?" ), entry and entry.n or 1, tostring( key ) )
+        end
+    else
+        lines[ #lines + 1 ] = "No errors recorded."
+    end
+
+    if Hekili._lastPredictionError then
+        lines[ #lines + 1 ] = "\nLast prediction error:\n" .. tostring( Hekili._lastPredictionError )
+    end
+
+    if Hekili._lastEventError then
+        lines[ #lines + 1 ] = "\nLast event error:\n" .. tostring( Hekili._lastEventError )
+    end
+
+    return table.concat( lines, "\n" )
+end
+
+local function RefreshErrorWindow()
+    local text = GetErrorText()
+    errorWindow.box:SetText( text )
+
+    local _, lineCount = text:gsub( "\n", "" )
+    errorWindow.box:SetHeight( 20 + 16 * lineCount )
+end
+
+local function ShowErrorWindow( customText )
+    if not errorWindow then
+        local frame = CreateFrame( "Frame", "HekiliErrorWindow", UIParent, "BackdropTemplate" )
+        frame:SetSize( 640, 440 )
+        frame:SetPoint( "CENTER" )
+        frame:SetFrameStrata( "DIALOG" )
+        frame:EnableMouse( true )
+        frame:SetMovable( true )
+        frame:RegisterForDrag( "LeftButton" )
+        frame:SetScript( "OnDragStart", frame.StartMoving )
+        frame:SetScript( "OnDragStop", frame.StopMovingOrSizing )
+        frame:SetClampedToScreen( true )
+
+        if frame.SetBackdrop then
+            frame:SetBackdrop( {
+                bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
+                edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+                tile = true, tileSize = 32, edgeSize = 32,
+                insets = { left = 11, right = 12, top = 12, bottom = 11 },
+            } )
+        end
+
+        local title = frame:CreateFontString( nil, "OVERLAY", "GameFontNormalLarge" )
+        title:SetPoint( "TOP", 0, -16 )
+        title:SetText( "Hekili Errors" )
+
+        local close = CreateFrame( "Button", nil, frame, "UIPanelCloseButton" )
+        close:SetPoint( "TOPRIGHT", -4, -4 )
+
+        local scroll = CreateFrame( "ScrollFrame", nil, frame, "UIPanelScrollFrameTemplate" )
+        scroll:SetPoint( "TOPLEFT", 16, -48 )
+        scroll:SetPoint( "BOTTOMRIGHT", -34, 64 )
+
+        local box = CreateFrame( "EditBox", nil, scroll )
+        box:SetMultiLine( true )
+        box:SetFontObject( ChatFontNormal )
+        box:SetWidth( 570 )
+        box:SetAutoFocus( false )
+        box:SetScript( "OnEscapePressed", function( self ) self:ClearFocus() end )
+        box:SetScript( "OnEditFocusGained", function( self ) self:HighlightText() end )
+        scroll:SetScrollChild( box )
+
+        local hint = frame:CreateFontString( nil, "OVERLAY", "GameFontHighlightSmall" )
+        hint:SetPoint( "BOTTOM", 0, 42 )
+        hint:SetText( "Ctrl+A, Ctrl+C to copy.  /hekili errors clear resets the log." )
+
+        local clear = CreateFrame( "Button", nil, frame, "UIPanelButtonTemplate" )
+        clear:SetSize( 120, 22 )
+        clear:SetPoint( "BOTTOM", 0, 16 )
+        clear:SetText( "Clear" )
+        clear:SetScript( "OnClick", function()
+            wipe( Hekili.ErrorDB )
+            wipe( Hekili.ErrorKeys )
+            RefreshErrorWindow()
+        end )
+
+        frame.box = box
+        frame.scroll = scroll
+        errorWindow = frame
+    end
+
+    if customText then
+        errorWindow.box:SetText( customText )
+        local _, lineCount = customText:gsub( "\n", "" )
+        errorWindow.box:SetHeight( 20 + 16 * lineCount )
+    else
+        RefreshErrorWindow()
+    end
+
+    errorWindow:Show()
+    errorWindow:Raise()
+end
+
 function Hekili:CmdLine( input )
     -- Trim the input once and handle empty or 'skeleton' input
     input = input and input:trim() or ""
@@ -90,7 +200,39 @@ function Hekili:CmdLine( input )
         recover  = function () self:HandleRecoverCommand() end,
         fix      = function () self:HandleFixCommand( args ) end,
         snapshot = function () self:MakeSnapshot() end,
-        skeleton = function () self:HandleSkeletonCommand( input ) end
+        skeleton = function () self:HandleSkeletonCommand( input ) end,
+        errors   = function ()
+            if args[2] == "clear" then
+                wipe( Hekili.ErrorDB )
+                wipe( Hekili.ErrorKeys )
+                self:Print( "Error log cleared." )
+                if errorWindow then RefreshErrorWindow() end
+                return
+            end
+
+            ShowErrorWindow()
+        end,
+
+        -- Runs the Primary display evaluation with debug on and shows the
+        -- per-entry reasons for anything that was skipped.
+        why = function ()
+            local wasDebug = Hekili.ActiveDebug
+            Hekili.ActiveDebug = true
+            Hekili:ForceUpdate( "WHY", true )
+            Hekili:Update()
+            Hekili.ActiveDebug = wasDebug
+
+            local log = ns.debug and ns.debug.Primary and ns.debug.Primary.log
+            local out = {}
+
+            if type( log ) == "table" then
+                for i = 1, math.min( #log, 200 ) do out[ #out + 1 ] = tostring( log[ i ] ) end
+            end
+
+            if #out == 0 then out[ 1 ] = "No debug log captured." end
+
+            ShowErrorWindow( "Why: Primary\n\n" .. table.concat( out, "\n" ) )
+        end
     }
 
     -- Execute the corresponding command handler or show error message

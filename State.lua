@@ -28,7 +28,19 @@ local UnpackAuraData = AuraUtil.UnpackAuraData
 local GetSpellCharges = function(spellID)
     local spellChargeInfo = GetSpellCharges(spellID);
     if spellChargeInfo then
-        return spellChargeInfo.currentCharges, spellChargeInfo.maxCharges, spellChargeInfo.cooldownStartTime, spellChargeInfo.cooldownDuration, spellChargeInfo.chargeModRate;
+        local maxCharges = ns.SecretOr( spellChargeInfo.maxCharges, 1 )
+        if not ns.Accessible( spellChargeInfo.currentCharges ) then
+            -- Midnight: currentCharges/cooldown fields are secret in
+            -- restricted combat, but isActive/maxCharges are NeverSecret.
+            if spellChargeInfo.isActive == false then
+                return maxCharges, maxCharges, 0, 0, 1
+            end
+            return 0, maxCharges, nil, nil, 1
+        end
+        return spellChargeInfo.currentCharges, maxCharges,
+            ns.SecretOr( spellChargeInfo.cooldownStartTime, nil ),
+            ns.SecretOr( spellChargeInfo.cooldownDuration, nil ),
+            ns.SecretOr( spellChargeInfo.chargeModRate, 1 );
     end
 end
 local FindPlayerAuraByID, IsAbilityDisabled, IsDisabledCovenantSpell = ns.FindPlayerAuraByID, ns.IsAbilityDisabled, ns.IsDisabledCovenantSpell
@@ -137,11 +149,41 @@ state.off_hand = {
 
 state.gcd = {}
 
+-- SimC APLs reference fight_style.* (Patchwerk / DungeonSlice / DungeonRoute)
+-- and apex.N (Apex talent ranks). Provide both so conditions compile.
+state.fight_style = setmetatable( {
+    current = "none",
+}, {
+    __index = function( t, k )
+        if type( k ) ~= "string" then return false end
+        if k == t.current then return true end
+
+        -- DungeonRoute and DungeonSlice both describe instanced dungeon play.
+        if k == "dungeonslice" or k == "dungeonroute" then
+            return t.current == "dungeonroute" or t.current == "dungeonslice"
+        end
+
+        -- Patchwerk variants describe non-instanced single-target play.
+        if k == "patchwerk" or k == "castingpatchwerk" or k == "patchwerk_healing" then
+            return t.current == "patchwerk"
+        end
+
+        return false
+    end
+} )
+
+-- Apex talent ranks are not exposed through a stable API; 0 fails closed.
+state.apex = { [ 1 ] = 0, [ 2 ] = 0, [ 3 ] = 0 }
+
 state.hero_tree = setmetatable( {
     current = "none"
 }, {
     __index = function( t, k )
-        return k == t.current
+        if type( k ) ~= "string" then return false end
+        if k == t.current then return true end
+        -- Midnight hero trees may be named with or without underscores
+        -- (e.g. "voidscarred" vs "void_scarred"); compare stripped forms.
+        return ( k:gsub( "[^%w]", "" ) == t.current:gsub( "[^%w]", "" ) )
     end
 } )
 
@@ -199,10 +241,10 @@ state.stance = {}
 state.stat = {}
 state.swings = {
     mh_actual = 0,
-    mh_speed = UnitAttackSpeed( "player" ) > 0 and UnitAttackSpeed( "player" ) or 2.6,
+    mh_speed = ns.SecretOr( UnitAttackSpeed( "player" ), 2.6 ) or 2.6,
     mh_projected = 2.6,
     oh_actual = 0,
-    oh_speed = select( 2, UnitAttackSpeed( "player" ) ) or 2.6,
+    oh_speed = ns.SecretOr( select( 2, UnitAttackSpeed( "player" ) ), 2.6 ),
     oh_projected = 3.9
 }
 state.system = {}
@@ -2218,12 +2260,12 @@ do
 
             elseif k == "level" then t[k] = UnitEffectiveLevel("player") or MAX_PLAYER_LEVEL
             elseif k == "mounted" or k == "is_mounted" then t[k] = IsMounted()
-            elseif k == "moving" then t[k] = ( GetUnitSpeed("player") > 0 )
+            elseif k == "moving" then t[k] = ns.SecretOr( GetUnitSpeed("player"), 0 ) > 0
             elseif k == "raid" then t[k] = IsInRaid() and t.group_members > 5
             elseif k == "solo" then t[k] = t.group_members == 1
             elseif k == "tanking" then t[k] = t.role.tank and t.aggro
             elseif k == "group_health" then
-                local health, maxHealth, absorbs = UnitHealth( "player" ), UnitHealthMax( "player" ), UnitGetTotalAbsorbs( "player" )
+                local health, maxHealth, absorbs = ns.SecretOr( UnitHealth( "player" ), 0 ), ns.SecretOr( UnitHealthMax( "player" ), 0 ), ns.SecretOr( UnitGetTotalAbsorbs( "player" ), 0 )
                 local count = 1
 
                 for i = 2, 5 do
@@ -2231,9 +2273,9 @@ do
                     if UnitExists( token ) and not UnitIsDeadOrGhost( token )then
                         count = count + 1
 
-                        health = health + UnitHealth( token )
-                        maxHealth = maxHealth + UnitHealthMax( token )
-                        absorbs = absorbs + UnitGetTotalAbsorbs( token )
+                        health = health + ns.SecretOr( UnitHealth( token ), 0 )
+                        maxHealth = maxHealth + ns.SecretOr( UnitHealthMax( token ), 0 )
+                        absorbs = absorbs + ns.SecretOr( UnitGetTotalAbsorbs( token ), 0 )
                     end
                 end
 
@@ -2241,15 +2283,15 @@ do
                 t[k] = effHealthPct
 
             elseif k == "at_risk" then
-                local health, maxHealth, absorbs = UnitHealth( "player" ), UnitHealthMax( "player" ), UnitGetTotalAbsorbs( "player" )
+                local health, maxHealth, absorbs = ns.SecretOr( UnitHealth( "player" ), 0 ), ns.SecretOr( UnitHealthMax( "player" ), 0 ), ns.SecretOr( UnitGetTotalAbsorbs( "player" ), 0 )
                 local count = ( 100 * ( health + absorbs ) / maxHealth ) < 70 and 1 or 0
 
                 for i = 2, 5 do
                     local token = "party" .. i
                     if UnitExists( token ) and not UnitIsDeadOrGhost( token )then
-                        health = health + UnitHealth( token )
-                        maxHealth = maxHealth + UnitHealthMax( token )
-                        absorbs = absorbs + UnitGetTotalAbsorbs( token )
+                        health = health + ns.SecretOr( UnitHealth( token ), 0 )
+                        maxHealth = maxHealth + ns.SecretOr( UnitHealthMax( token ), 0 )
+                        absorbs = absorbs + ns.SecretOr( UnitGetTotalAbsorbs( token ), 0 )
 
                         if ( 100 * ( health + absorbs ) / maxHealth ) < 70 and 1 or 0 then count = count + 1 end
                     end
@@ -2603,19 +2645,19 @@ ns.metatables.mt_spec = mt_spec
 local mt_stat = {
     __index = function(t, k)
         if k == "strength" then
-            t[k] = UnitStat( "player", 1 )
+            t[k] = ns.SecretOr( UnitStat( "player", 1 ), 0 )
 
         elseif k == "agility" then
-            t[k] = UnitStat( "player", 2 )
+            t[k] = ns.SecretOr( UnitStat( "player", 2 ), 0 )
 
         elseif k == "stamina" then
-            t[k] = UnitStat( "player", 3 )
+            t[k] = ns.SecretOr( UnitStat( "player", 3 ), 0 )
 
         elseif k == "intellect" then
-            t[k] = UnitStat( "player", 4 )
+            t[k] = ns.SecretOr( UnitStat( "player", 4 ), 0 )
 
         elseif k == "spirit" then
-            t[k] = UnitStat( "player", 5 )
+            t[k] = ns.SecretOr( UnitStat( "player", 5 ), 0 )
 
         elseif k == "health" then
             return state.health and state.health.current or 50000
@@ -2657,64 +2699,66 @@ local mt_stat = {
             return state.runic_power and state.runic_power.max or 0
 
         elseif k == "spell_power" then
-            t[k] = GetSpellBonusDamage(7)
+            t[k] = ns.SecretOr( GetSpellBonusDamage(7), 0 )
 
         elseif k == "mp5" then
             t[k] = state.mana and state.mana.regen or 0
 
         elseif k == "attack_power" then
-            t[k] = UnitAttackPower("player") + UnitWeaponAttackPower("player")
+            t[k] = ns.SecretOr( UnitAttackPower("player"), 0 ) + ns.SecretOr( UnitWeaponAttackPower("player"), 0 )
 
         elseif k == "crit_rating" then
-            t[k] = GetCombatRating(CR_CRIT_MELEE)
+            t[k] = ns.SecretOr( GetCombatRating(CR_CRIT_MELEE), 0 )
 
         elseif k == "haste_rating" then
-            t[k] = GetCombatRating(CR_HASTE_MELEE)
+            t[k] = ns.SecretOr( GetCombatRating(CR_HASTE_MELEE), 0 )
 
         elseif k == "weapon_dps" or k == "weapon_offhand_dps" then
             local low, high, offlow, offhigh = UnitDamage( "player" )
+            low = ns.SecretOr( low, 0 )
+            high = ns.SecretOr( high, 0 )
             t.weapon_dps = 0.5 * ( low + high )
             t.weapon_offhand_dps = 0.5 * ( low + high )
 
         elseif k == "weapon_speed" or k == "weapon_offhand_speed" then
             local main, off = UnitAttackSpeed( "player" )
-            t.weapon_speed = main or 0
-            t.weapon_offhand_speed = off or 0
+            t.weapon_speed = ns.SecretOr( main, 0 )
+            t.weapon_offhand_speed = ns.SecretOr( off, 0 )
 
         elseif k == "armor" or k == "bonus_armor" then
             local _, eff, _, bonus = UnitArmor( "player" )
-            t.armor = eff or 0
-            t.bonus_armor = bonus or 0
+            t.armor = ns.SecretOr( eff, 0 )
+            t.bonus_armor = ns.SecretOr( bonus, 0 )
 
         elseif k == "resilience_rating" then
-            t[k] = GetCombatRating(CR_CRIT_TAKEN_SPELL)
+            t[k] = ns.SecretOr( GetCombatRating(CR_CRIT_TAKEN_SPELL), 0 )
 
         elseif k == "mastery_rating" then
-            t[k] = GetCombatRating(CR_MASTERY)
+            t[k] = ns.SecretOr( GetCombatRating(CR_MASTERY), 0 )
 
         elseif k == "mastery_value" then
-            t[k] = GetMasteryEffect() / 100
+            t[k] = ns.SecretOr( GetMasteryEffect(), 0 ) / 100
 
         elseif k == "versatility_atk_rating" then
-            t[k] = GetCombatRating(CR_VERSATILITY_DAMAGE_DONE)
+            t[k] = ns.SecretOr( GetCombatRating(CR_VERSATILITY_DAMAGE_DONE), 0 )
 
         elseif k == "versatility_atk_mod" then
-            t[k] = GetCombatRatingBonus(CR_VERSATILITY_DAMAGE_DONE) / 100
+            t[k] = ns.SecretOr( GetCombatRatingBonus(CR_VERSATILITY_DAMAGE_DONE), 0 ) / 100
 
         elseif k == "versatility_def_rating" then
-            t[k] = GetCombatRating(CR_VERSATILITY_DAMAGE_TAKEN)
+            t[k] = ns.SecretOr( GetCombatRating(CR_VERSATILITY_DAMAGE_TAKEN), 0 )
 
         elseif k == "versatility_def_mod" then
-            t[k] = GetCombatRatingBonus(CR_VERSATILITY_DAMAGE_TAKEN) / 100
+            t[k] = ns.SecretOr( GetCombatRatingBonus(CR_VERSATILITY_DAMAGE_TAKEN), 0 ) / 100
 
         elseif k == "mod_haste_pct" then
             t[k] = 0
 
         elseif k == "spell_haste" then
-            t[k] = ( UnitSpellHaste( "player" ) + ( t.mod_haste_pct or 0 ) ) / 100
+            t[k] = ( ns.StatNum( UnitSpellHaste, "player" ) + ( t.mod_haste_pct or 0 ) ) / 100
 
         elseif k == "melee_haste" then
-            t[k] = ( GetMeleeHaste() + ( t.mod_haste_pct or 0 ) ) / 100
+            t[k] = ( ns.StatNum( GetMeleeHaste ) + ( t.mod_haste_pct or 0 ) ) / 100
 
         elseif k == "haste" then
             t[k] = t.spell_haste or t.melee_haste
@@ -2723,7 +2767,7 @@ local mt_stat = {
             t[k] = 0
 
         elseif k == "crit" then
-            t[k] = ( max( GetCritChance(), GetSpellCritChance( "player" ), GetRangedCritChance() ) + ( t.mod_crit_pct or 0 ) )
+            t[k] = ( max( ns.StatNum( GetCritChance ), ns.StatNum( GetSpellCritChance, "player" ), ns.StatNum( GetRangedCritChance ) ) + ( t.mod_crit_pct or 0 ) )
 
         end
 
@@ -2757,6 +2801,9 @@ do
                     -- This is actually a totem; check them.
                     for i = 1, 5 do
                         local present, name, start, duration, icon, _, spellID = GetTotemInfo( i )
+                        name = ns.SecretOr( name, nil )
+                        start, duration = ns.SecretOr( start, 0 ), ns.SecretOr( duration, 0 )
+                        icon, spellID = ns.SecretOr( icon, nil ), ns.SecretOr( spellID, nil )
                         if duration == 0 then duration = 3600 end
 
                         local ability = class.abilities[ spellID ]
@@ -2791,7 +2838,7 @@ do
                 petGUID = petGUID and tonumber( petGUID:match( "%-(%d+)%-[0-9A-F]+$" ) )
 
                 local id = t.id
-                if petGUID and id == petGUID and UnitHealth( "pet" ) > 0 then
+                if petGUID and id == petGUID and ns.SecretOr( UnitHealth( "pet" ), 0 ) > 0 then
                     t.expires = state.query_time + 3600
                 else
                     t.expires = 0
@@ -2923,13 +2970,13 @@ do
                 return UnitExists( "pet" ) and ( not UnitIsDead( "pet" ) )
 
             elseif k == "alive" then
-                return UnitExists( "pet" ) and not UnitIsDead( "pet" ) and UnitHealth( "pet" ) > 0
+                return UnitExists( "pet" ) and not UnitIsDead( "pet" ) and ns.SecretOr( UnitHealth( "pet" ), 0 ) > 0
 
             elseif k == "dead" then
                 return UnitExists( "pet" ) and UnitIsDead( "pet" )
 
             elseif k == "health_pct" or k == "health_percent" then
-                if t.alive then return 100 * UnitHealth( "pet" ) / UnitHealthMax( "pet" ) end
+                if t.alive then return 100 * ns.SecretOr( UnitHealth( "pet" ), 0 ) / math.max( 1, ns.SecretOr( UnitHealthMax( "pet" ), 0 ) ) end
                 return 100
 
             end
@@ -3160,7 +3207,7 @@ do
             elseif k == "is_undead" then t[k] = UnitCreatureType( "target" ) == BATTLE_PET_NAME_4
 
             elseif k == "level" then t[k] = UnitLevel( "target" ) or UnitLevel( "player" ) or MAX_PLAYER_LEVEL
-            elseif k == "moving" then t[k] = GetUnitSpeed( "target" ) > 0
+            elseif k == "moving" then t[k] = ns.SecretOr( GetUnitSpeed( "target" ), 0 ) > 0
             elseif k == "real_ttd" or k == "true_ttd" then
                 t[k] = Hekili:GetTTD( "target" )
 
@@ -3227,10 +3274,10 @@ do
     mt_target_health = {
         __index = function(t, k)
             if k == "current" or k == "actual" then
-                return UnitCanAttack("player", "target") and not UnitIsDead( "target" ) and UnitHealth("target") or 100000
+                return UnitCanAttack("player", "target") and not UnitIsDead( "target" ) and ns.SecretOr( UnitHealth("target"), 0 ) or 100000
 
             elseif k == "max" then
-                return UnitCanAttack("player", "target") and not UnitIsDead( "target" ) and UnitHealthMax("target") or 100000
+                return UnitCanAttack("player", "target") and not UnitIsDead( "target" ) and ns.SecretOr( UnitHealthMax("target"), 0 ) or 100000
 
             elseif k == "pct" or k == "percent" then
                 return t.max ~= 0 and ( 100 * t.current / t.max ) or 100
@@ -3272,10 +3319,26 @@ do
         true_remains = 1,
     }
 
-    local function GetUnpackedSpellCooldown( spellID )
+    local function GetUnpackedSpellCooldown( spellID, fallbackDuration )
         local spellCooldownInfo = C_Spell.GetSpellCooldown( spellID );
         if spellCooldownInfo then
-            return spellCooldownInfo.startTime, spellCooldownInfo.duration, spellCooldownInfo.isEnabled, spellCooldownInfo.modRate;
+            local startTime, duration = spellCooldownInfo.startTime, spellCooldownInfo.duration
+            if not ns.Accessible( startTime ) or not ns.Accessible( duration ) then
+                -- Midnight secret cooldown window: isActive is NeverSecret.
+                -- Inactive means definitively off cooldown. Active means an
+                -- unknown window: assume the ability's static cooldown so the
+                -- queue moves on instead of repeating the same spell. Never do
+                -- arithmetic on the secret values themselves.
+                if spellCooldownInfo.isActive == false then
+                    return 0, 0, true, 1
+                end
+
+                local fallback = tonumber( fallbackDuration ) or 0
+                if fallback <= 0 then fallback = 60 end
+
+                return state.query_time or GetTime(), fallback, true, 1
+            end
+            return startTime, duration, spellCooldownInfo.isEnabled, ns.SecretOr( spellCooldownInfo.modRate, 1 );
         end
     end
 
@@ -3322,10 +3385,16 @@ do
 
                 if id > 0 then
                     local _, modRate = nil, 1
-                    start, duration, _, modRate = GetCooldown( id )
+
+                    if GetCooldown == GetUnpackedSpellCooldown then
+                        start, duration, _, modRate = GetCooldown( id, max( ability.cooldown or 0, ability.recharge or 0 ) )
+                    else
+                        start, duration, _, modRate = GetCooldown( id )
+                    end
 
                     local lossStart, lossDuration = GetSpellLossOfControlCooldown( id )
-                    if lossStart and lossDuration and lossStart + lossDuration > start + duration then
+                    lossStart, lossDuration = ns.SecretOr( lossStart, 0 ), ns.SecretOr( lossDuration, 0 )
+                    if lossStart > 0 and lossDuration > 0 and lossStart + lossDuration > start + duration then
                         start = lossStart
                         duration = lossDuration
                     end
@@ -4308,6 +4377,50 @@ do
             local aura = class.auras[ k ]
 
             if not aura then
+                -- Midnight: auras added or renamed after registration.
+                -- Resolve the token once and synthesize a minimal model so
+                -- handlers keep working without an explicit registration.
+                --
+                -- Talent-granted buffs frequently do not match a spell name,
+                -- so try the talent table and the ability table too: both
+                -- usually share the spell ID with the buff they grant.
+                local function lookup( key )
+                    local talentData = class.talents[ key ]
+                    local talentID = type( talentData ) == "table" and talentData[ 2 ] or nil
+                    if type( talentID ) == "number" and talentID > 0 then return talentID end
+
+                    local ability = class.abilities[ key ]
+                    local abilityID = ability and ability.id or nil
+                    if type( abilityID ) == "number" and abilityID > 0 then return abilityID end
+                end
+
+                local base = k:gsub( "_buff$", "" ):gsub( "_debuff$", "" )
+                    :gsub( "_stack$", "" ):gsub( "_stacks$", "" ):gsub( "_%d+$", "" )
+
+                local spellID = lookup( k ) or ( base ~= k and lookup( base ) ) or nil
+                local auraName = k
+
+                if not spellID and C_Spell and type( C_Spell.GetSpellInfo ) == "function" then
+                    local pretty = k:gsub( "_", " " )
+                    local info = C_Spell.GetSpellInfo( pretty ) or C_Spell.GetSpellInfo( ns.titleCase( pretty ) )
+                    spellID = info and info.spellID
+                    auraName = info and info.name or auraName
+                end
+
+                if type( spellID ) == "number" and ns.Accessible( spellID ) then
+                    aura = {
+                        key = k,
+                        name = auraName,
+                        id = spellID,
+                        duration = 0,
+                        max_stack = 1,
+                    }
+                    class.auras[ k ] = aura
+                    class.auras[ spellID ] = aura
+                end
+            end
+
+            if not aura then
                 if Hekili.PLAYER_ENTERING_WORLD and not buffs_warned[ k ] then
                     Hekili:Error( "Unknown buff in [" .. state.scriptID .. "]: " .. k .. "\n\n" .. debugstack() )
                     buffs_warned[ k ] = true
@@ -4630,7 +4743,7 @@ local mt_default_totem = {
             local _, name, start, duration, icon, modRate, spellID = GetTotemInfo( t.totem )
 
             t.name = name
-            t.expires = ( start or 0 ) + ( duration or 0 )
+            t.expires = ns.SecretOr( start, 0 ) + ns.SecretOr( duration, 0 )
 
             return t[ k ]
 
@@ -4665,28 +4778,28 @@ local mt_totem = {
             local _, name, start, duration = GetTotemInfo(1)
 
             t[k] = {
-            key = k, totem = 1, name = name, expires = (start + duration) or 0, }
+            key = k, totem = 1, name = name, expires = ns.SecretOr( start, 0 ) + ns.SecretOr( duration, 0 ), }
             return t[k]
 
         elseif k == "earth" then
             local _, name, start, duration = GetTotemInfo(2)
 
             t[k] = {
-            key = k, totem = 2, name = name, expires = (start + duration) or 0, }
+            key = k, totem = 2, name = name, expires = ns.SecretOr( start, 0 ) + ns.SecretOr( duration, 0 ), }
             return t[k]
 
         elseif k == "water" then
             local _, name, start, duration = GetTotemInfo(3)
 
             t[k] = {
-            key = k, totem = 3, name = name, expires = (start + duration) or 0, }
+            key = k, totem = 3, name = name, expires = ns.SecretOr( start, 0 ) + ns.SecretOr( duration, 0 ), }
             return t[k]
 
         elseif k == "air" then
             local _, name, start, duration = GetTotemInfo(4)
 
             t[k] = {
-            key = k, totem = 4, name = name, expires = (start + duration) or 0, }
+            key = k, totem = 4, name = name, expires = ns.SecretOr( start, 0 ) + ns.SecretOr( duration, 0 ), }
             return t[k]
         end
 
@@ -5997,11 +6110,20 @@ do
 
         local i = 1
         while ( true ) do
-            local buffData = GetBuffDataByIndex( unit, i )
-            if not buffData then break end
+            local okBuff, buffData = pcall( GetBuffDataByIndex, unit, i )
+            if not okBuff or not buffData then break end
 
             local name, _, count, _, duration, expires, caster, _, _, spellID, _, _, _, _, timeMod, v1, v2, v3 = UnpackAuraData( buffData )
             if not name then break end
+            if spellID ~= nil and not ns.Accessible( spellID ) then spellID = -1 end
+            count = ns.SecretOr( count, 0 )
+            duration = ns.SecretOr( duration, 0 )
+            expires = ns.SecretOr( expires, 0 )
+            timeMod = ns.SecretOr( timeMod, 0 )
+            v1 = ns.SecretOr( v1, 0 )
+            v2 = ns.SecretOr( v2, 0 )
+            v3 = ns.SecretOr( v3, 0 )
+            if caster ~= nil and not ns.Accessible( caster ) then caster = nil end
 
             local aura = class.auras[ spellID ]
             local shared = aura and aura.shared
@@ -6045,11 +6167,20 @@ do
 
         i = 1
         while ( true ) do
-            local debuffData = GetDebuffDataByIndex( unit, i )
-            if not debuffData then break end
+            local okDebuff, debuffData = pcall( GetDebuffDataByIndex, unit, i )
+            if not okDebuff or not debuffData then break end
 
             local name, _, count, _, duration, expires, caster, _, _, spellID, _, _, _, _, timeMod, v1, v2, v3 = UnpackAuraData( debuffData )
             if not name then break end
+            if spellID ~= nil and not ns.Accessible( spellID ) then spellID = -1 end
+            count = ns.SecretOr( count, 0 )
+            duration = ns.SecretOr( duration, 0 )
+            expires = ns.SecretOr( expires, 0 )
+            timeMod = ns.SecretOr( timeMod, 0 )
+            v1 = ns.SecretOr( v1, 0 )
+            v2 = ns.SecretOr( v2, 0 )
+            v3 = ns.SecretOr( v3, 0 )
+            if caster ~= nil and not ns.Accessible( caster ) then caster = nil end
 
             local aura = class.auras[ spellID ]
             local shared = aura and aura.shared
@@ -6800,6 +6931,12 @@ do
         -- This will be our comprehensive resetter.
         state:ResetQueues()
 
+        local instanceType
+        if type( IsInInstance ) == "function" then
+            instanceType = select( 2, IsInInstance() )
+        end
+        state.fight_style.current = instanceType == "party" and "dungeonroute" or "patchwerk"
+
         -- TODO:  Review.  How many of these are necessary?
         state.resetting = true
 
@@ -6868,6 +7005,10 @@ do
 
         for i = 1, 5 do
             local _, _, start, duration, icon = GetTotemInfo( i )
+            -- Totem fields can be secret in restricted combat; a secret may
+            -- never be used as a table key or in arithmetic.
+            icon = ns.SecretOr( icon, nil )
+            start, duration = ns.SecretOr( start, 0 ), ns.SecretOr( duration, 0 )
             if icon and class.totems[ icon ] then
                 summonPet( class.totems[ icon ], start + duration - state.now )
             end
@@ -6896,8 +7037,29 @@ do
             local res = rawget( state, k )
 
             if res then
-                res.actual = UnitPower( "player", power.type )
-                res.max = UnitPowerMax( "player", power.type )
+                -- Restricted combat hides power values. Extrapolate from
+                -- the last readable value + regeneration instead of
+                -- pretending every resource is empty (which disabled every
+                -- ability with a resource cost).
+                local nowTime = state.now or GetTime()
+                local maxPower = ns.SecretOr( UnitPowerMax( "player", power.type ), res.max or 0 )
+                local actual = ns.SecretOr( UnitPower( "player", power.type ), nil )
+
+                if actual == nil then
+                    local regen = ns.SecretOr( res.regen_combined or res.active_regen, 0 )
+                    -- Never observed: assume full (e.g. 100 energy for a
+                    -- Brewmaster) rather than empty, which would block every
+                    -- ability with a resource cost.
+                    local previous = res.actual
+                    if previous == nil then previous = maxPower end
+                    actual = previous + regen * max( 0, nowTime - ( res.last_actual_time or nowTime ) )
+                else
+                    res.last_actual_time = nowTime
+                end
+
+                res.max = maxPower
+                if maxPower > 0 and actual > maxPower then actual = maxPower end
+                res.actual = actual
 
                 if res.max > 0 then foundResource = true end
 
@@ -6908,17 +7070,39 @@ do
                 res.last_tick = rawget( res, "last_tick" ) or 0
                 res.tick_rate = rawget( res, "tick_rate" ) or 0.1
 
+                -- Restricted combat hides regeneration rates too. A zero rate
+                -- makes every spender look 3600s away, so fall back to the
+                -- spec's known base regeneration instead.
+                local function fallbackRegen()
+                    if k == "energy" then
+                        return 10 * ( 1 + ( ns.SecretOr( state.haste, 0 ) or 0 ) / 100 )
+                    elseif k == "focus" then
+                        return 10
+                    elseif k == "mana" then
+                        return 0.02
+                    end
+                    return 0
+                end
+
                 if power.type == Enum.PowerType.Mana then
                     local inactive, active = GetManaRegen()
 
-                    res.active_regen = active or 0
-                    res.inactive_regen = inactive or 0
+                    res.active_regen = ns.SecretOr( active, 0 )
+                    res.inactive_regen = ns.SecretOr( inactive, 0 )
+
+                    if res.active_regen <= 0 then res.active_regen = fallbackRegen() end
+                    if res.inactive_regen <= 0 then res.inactive_regen = fallbackRegen() end
+
                     res.regen = nil
                 else
                     if ResourceRegenerates( k ) then
                         local inactive, active = GetPowerRegenForPowerType( power.type )
-                        res.active_regen = active or 0.001
-                        res.inactive_regen = inactive or 0.001
+                        res.active_regen = ns.SecretOr( active, 0 )
+                        res.inactive_regen = ns.SecretOr( inactive, 0 )
+
+                        if res.active_regen <= 0 then res.active_regen = fallbackRegen() end
+                        if res.inactive_regen <= 0 then res.inactive_regen = fallbackRegen() end
+
                         res.regen = nil
                     else
                         res.regen = 0.001
@@ -6957,14 +7141,14 @@ do
             state.health.initialized = true
         end
         state.health.current = nil
-        state.health.actual = UnitHealth( "player" ) or 10000
-        state.health.max = max( 1, UnitHealthMax( "player" ) or 10000 )
+        state.health.actual = ns.SecretOr( UnitHealth( "player" ), 10000 )
+        state.health.max = max( 1, ns.SecretOr( UnitHealthMax( "player" ), 10000 ) )
         state.health.regen = 0.001
 
         -- TODO: All of this stuff for swings is terrible.
         state.swings.mh_speed, state.swings.oh_speed = UnitAttackSpeed( "player" )
-        state.swings.mh_speed = state.swings.mh_speed or 0
-        state.swings.oh_speed = state.swings.oh_speed or 0
+        state.swings.mh_speed = ns.SecretOr( state.swings.mh_speed, 0 )
+        state.swings.oh_speed = ns.SecretOr( state.swings.oh_speed, 0 )
 
         state.mainhand_speed = state.swings.mh_speed or 0
         state.offhand_speed = state.swings.oh_speed or 0
@@ -7652,7 +7836,7 @@ do
             end
         else
             local usable = ability.usable
-            if type( usable ) == "number" and not IsUsableSpell( usable ) then
+            if type( usable ) == "number" and not state.IsUsableSpell( usable ) then
                 return false, "IsUsableSpell(" .. usable .. ") was false"
             elseif type( usable ) == "boolean" and not usable then
                 return false, "ability.usable was false"

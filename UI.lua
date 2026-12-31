@@ -454,7 +454,10 @@ end
 
 
 do
-    ns.UI.Menu = ns.UI.Menu or CreateFrame( "Frame", "HekiliMenu", UIParent, "UIDropDownMenuTemplate" )
+    -- UIDropDownMenuTemplate is deprecated FrameXML; never let a missing
+    -- template take down addon load on newer clients.
+    local okMenu, createdMenu = pcall( CreateFrame, "Frame", "HekiliMenu", UIParent, "UIDropDownMenuTemplate" )
+    ns.UI.Menu = ns.UI.Menu or ( okMenu and createdMenu ) or CreateFrame( "Frame", "HekiliMenu", UIParent )
     local menu = ns.UI.Menu
 
     Hekili:ProfileFrame( "HekiliMenu", menu )
@@ -580,7 +583,7 @@ do
     local specsParsed = false
     menu.args = {}
 
-    UIDropDownMenu_SetDisplayMode( menu, "MENU" )
+    if UIDropDownMenu_SetDisplayMode then UIDropDownMenu_SetDisplayMode( menu, "MENU" ) end
 
     function menu:initialize( level, list )
         if not level and not list then
@@ -943,7 +946,6 @@ do
 
         -- These re-register flash frames in SpellFlash (after 0.5 - 1.0s).
         ACTIONBAR_HIDEGRID = 1,
-        LEARNED_SPELL_IN_TAB = 1,
         CHARACTER_POINTS_CHANGED = 1,
         ACTIVE_TALENT_GROUP_CHANGED = 1,
         UPDATE_MACROS = 1,
@@ -1161,15 +1163,18 @@ do
                     self.HasRecommendations = true
 
                     for i, b in ipairs( self.Buttons ) do
-                        b.Recommendation = self.Recommendations[ i ]
+                        -- The queue can be shorter than the number of buttons
+                        -- (end of a list, partial build); never index nil.
+                        local rec = self.Recommendations[ i ]
+                        b.Recommendation = rec
 
-                        local action = b.Recommendation.actionName
-                        local caption = b.Recommendation.caption
-                        local indicator = b.Recommendation.indicator
-                        local keybind = b.Recommendation.keybind
-                        local exact_time = b.Recommendation.exact_time
+                        local action = rec and rec.actionName
+                        local caption = rec and rec.caption
+                        local indicator = rec and rec.indicator
+                        local keybind = rec and rec.keybind
+                        local exact_time = rec and rec.exact_time
 
-                        local ability = class.abilities[ action ]
+                        local ability = action and class.abilities[ action ]
 
                         if ability and ability.id < 0 and ability.id > -100 and action ~= "cancel_buff" or exact_time == nil then ability = nil end
 
@@ -1498,10 +1503,12 @@ do
 
                         if a.gcd ~= "off" then
                             start, duration = GetSpellCooldown( 61304 )
+                            start, duration = ns.SecretOr( start, 0 ), ns.SecretOr( duration, 0 )
                             if start > 0 then earliest_time = start + duration - now end
                         end
 
                         start, duration = select( 4, UnitCastingInfo( "player" ) )
+                        start, duration = ns.SecretOr( start, 0 ), ns.SecretOr( duration, 0 )
                         if start and start > 0 then earliest_time = max( ( start / 1000 ) + ( duration / 1000 ) - now, earliest_time ) end
 
                         local rStart, rDuration = 0, 0
@@ -1512,6 +1519,7 @@ do
                                 rStart, rDuration = GetSpellCooldown( a.id )
                             end
                         end
+                        rStart, rDuration = ns.SecretOr( rStart, 0 ), ns.SecretOr( rDuration, 0 )
                         if rStart > 0 then earliest_time = max( earliest_time, rStart + rDuration - now ) end
                     end
 
@@ -1603,7 +1611,14 @@ do
                                 if a.itemCd or a.item then
                                     unusable = not IsUsableItem( a.itemCd or a.item )
                                 else
-                                    _, unusable = IsUsableSpell( a.actualName or a.name )
+                                    -- Prefer the numeric spell ID: name lookups
+                                    -- are locale-dependent and some clients
+                                    -- reject non-numeric identifiers.
+                                    local usableID = a.id
+                                    if type( usableID ) ~= "number" or usableID <= 0 then
+                                        usableID = a.actualName or a.name
+                                    end
+                                    _, unusable = IsUsableSpell( usableID )
                                 end
 
                                 if i == 1 and ( conf.delays.fade or conf.delays.desaturate ) then
@@ -1698,8 +1713,10 @@ do
         end
 
         function d:RefreshCooldowns( event )
-            local gStart = GetSpellCooldown( 61304 )
-            local cStart = ( select( 4, UnitCastingInfo( "player" ) ) or select( 4, UnitChannelInfo( "player" ) ) or 0 ) / 1000
+            local gStart = ns.SecretOr( GetSpellCooldown( 61304 ), 0 )
+            local cStart = ns.SecretOr( select( 4, UnitCastingInfo( "player" ) ), nil )
+                or ns.SecretOr( select( 4, UnitChannelInfo( "player" ) ), nil ) or 0
+            cStart = cStart / 1000
 
             local now = GetTime()
             local conf = Hekili.DB.profile.displays[ self.id ]
@@ -1710,14 +1727,22 @@ do
                 if button.Action and button.Action == rec.actionName then
                     local cd = button.Cooldown
                     local ability = button.Ability
+                    -- Ability models can be absent (internal actions, imported
+                    -- packs referencing unregistered spells); fall back to the
+                    -- recommended spell ID so the cooldown swipe still works.
+                    local spellID = ability and ability.id or rec.actionID
 
                     local start, duration, enabled, modRate = 0, 0, 1, 1
 
-                    if ability.item then
+                    if ability and ability.item then
                         start, duration, enabled, modRate = GetItemCooldown( ability.item )
-                    elseif not ability.empowered then
-                        start, duration, enabled, modRate = GetSpellCooldown( ability.id )
+                    elseif spellID and ( not ability or not ability.empowered ) then
+                        start, duration, enabled, modRate = GetSpellCooldown( spellID )
                     end
+
+                    -- `or` does not sanitize secrets (a secret is truthy).
+                    start, duration = ns.SecretOr( start, 0 ), ns.SecretOr( duration, 0 )
+                    enabled, modRate = ns.SecretOr( enabled, 1 ), ns.SecretOr( modRate, 1 )
 
                     if i == 1 and conf.delays.extend and rec.exact_time > max( now, start + duration ) then
                         start = ( start > 0 and start ) or ( cStart > 0 and cStart ) or ( gStart > 0 and gStart ) or max( state.gcd.lastStart, state.combat )
@@ -1735,7 +1760,7 @@ do
                         cd.lastDuration = duration
                     end
 
-                    if i == 1 and ability.empowered and conf.empowerment.glow then
+                    if i == 1 and ability and ability.empowered and conf.empowerment.glow then
                         if state.empowerment.start > 0 and duration == 0 then
                             button.Empowerment:Show()
                         else
@@ -1900,6 +1925,8 @@ do
                 self:SetScript( "OnUpdate", self.OnUpdate )
                 self:SetScript( "OnEvent", self.OnEvent )
 
+                local function reg( e ) pcall( self.RegisterEvent, self, e ) end
+
                 if not self.Initialized then
                     -- Update Cooldown Wheels.
                     -- self:RegisterEvent( "ACTIONBAR_UPDATE_USABLE" )
@@ -1908,25 +1935,25 @@ do
                     -- self:RegisterEvent( "SPELL_UPDATE_USABLE" )
 
                     -- Show/Hide Overlay Glows.
-                    self:RegisterEvent( "SPELL_ACTIVATION_OVERLAY_GLOW_SHOW" )
-                    self:RegisterEvent( "SPELL_ACTIVATION_OVERLAY_GLOW_HIDE" )
+                    reg( "SPELL_ACTIVATION_OVERLAY_GLOW_SHOW" )
+                    reg( "SPELL_ACTIVATION_OVERLAY_GLOW_HIDE" )
 
                     -- Recalculate Alpha/Visibility.
                     for e in pairs( alphaUpdateEvents ) do
-                        self:RegisterEvent( e )
+                        reg( e )
                     end
 
                     -- Recheck spell displays if spells have changed.
-                    self:RegisterEvent( "SPELLS_CHANGED" )
-                    self:RegisterEvent( "CURRENT_SPELL_CAST_CHANGED" )
+                    reg( "SPELLS_CHANGED" )
+                    reg( "CURRENT_SPELL_CAST_CHANGED" )
 
                     -- Update keybindings.
                     for k in pairs( kbEvents ) do
-                        self:RegisterEvent( k )
+                        reg( k )
                     end
 
                     for k in pairs( flashEvents ) do
-                        self:RegisterEvent( k )
+                        reg( k )
                     end
 
                     self.Initialized = true
@@ -2221,7 +2248,7 @@ do
             end
 
             for packName, pack in pairs( profile.packs ) do
-                if pack.spec == 0 or pack.spec == state.spec.id then
+                if pack.spec == 0 or pack.spec == nil or pack.spec == state.spec.id then
                     for listName, list in pairs( pack.lists ) do
                         listActive[ packName .. ":" .. listName ] = true
 
@@ -2379,7 +2406,7 @@ do
             self.refreshTimer = self.refreshTimer + elapsed
         end
 
-        if Hekili.DB.profile.enabled and not Hekili.Pause then
+        if Hekili.DB and Hekili.DB.profile.enabled and not Hekili.Pause then
             -- Set refresh rates to default values
             self.refreshRate = self.refreshRate or 0.25
             self.combatRate = self.combatRate or 0.2
@@ -2421,7 +2448,18 @@ do
                 local ok, err = coroutine.resume( thread )
 
                 if not ok then
-                    err = err .. "\n\n" .. debugstack( thread )
+                    -- A dead thread never reaches the unlock at the end of
+                    -- Hekili.Update, which would freeze every display until
+                    -- reload. Release all locks, then report.
+                    for _, display in pairs( ns.UI.Displays ) do
+                        if display.SetThreadLocked then display:SetThreadLocked( false ) end
+                    end
+
+                    -- Capture the DEAD THREAD's traceback (debug.traceback
+                    -- accepts a thread as its first argument); debugstack()
+                    -- only reports the current stack and may be restricted.
+                    local okTrace, trace = pcall( debug.traceback, thread, tostring( err ) )
+                    err = tostring( err ) .. "\n\n" .. tostring( okTrace and trace or "" )
                     Hekili:Error( "Update: " .. err )
 
                     if Hekili.ActiveDebug then

@@ -12,6 +12,147 @@ local insert, concat = table.insert, table.concat
 local GetBuffDataByIndex, GetDebuffDataByIndex = C_UnitAuras.GetBuffDataByIndex, C_UnitAuras.GetDebuffDataByIndex
 local UnpackAuraData = AuraUtil.UnpackAuraData
 
+-- Midnight compatibility: the pre-11.0 legacy spell globals were removed from
+-- the client, but parts of Hekili (and bundled libs such as SpellFlashCore)
+-- still call them. Install legacy-signature shims built on C_Spell only when
+-- the client no longer provides the globals itself.
+local function midnightAccessible( v )
+    if v == nil then return true end
+    if type( issecretvalue ) == "function" then
+        local ok, res = pcall( issecretvalue, v )
+        if ok and res == true then return false end
+        if ok then return true end
+    end
+    if type( canaccessvalue ) ~= "function" then return true end
+    local ok, res = pcall( canaccessvalue, v )
+    return ok and res == true
+end
+
+if _G.GetSpellInfo == nil then
+    _G.GetSpellInfo = function( spellID )
+        local info = C_Spell.GetSpellInfo( spellID )
+        if info then
+            return info.name, nil,
+                midnightAccessible( info.iconID ) and info.iconID or nil,
+                midnightAccessible( info.castTime ) and info.castTime or 0,
+                midnightAccessible( info.minRange ) and info.minRange or 0,
+                midnightAccessible( info.maxRange ) and info.maxRange or 0,
+                midnightAccessible( info.spellID ) and info.spellID or nil,
+                midnightAccessible( info.originalIconID ) and info.originalIconID or nil
+        end
+    end
+end
+
+if _G.GetSpellTexture == nil then
+    _G.GetSpellTexture = C_Spell.GetSpellTexture
+end
+
+if _G.GetSpellLink == nil then
+    _G.GetSpellLink = C_Spell.GetSpellLink
+end
+
+if _G.GetSpellCooldown == nil then
+    _G.GetSpellCooldown = function( spellID )
+        local info = C_Spell.GetSpellCooldown( spellID )
+        if not info then return nil end
+        local startTime, duration = info.startTime, info.duration
+        if not midnightAccessible( startTime ) or not midnightAccessible( duration ) then
+            if info.isActive == false then return 0, 0, 1, 1 end
+            return GetTime(), 1, 1, 1
+        end
+        return startTime, duration, info.isEnabled and 1 or 0,
+            midnightAccessible( info.modRate ) and info.modRate or 1
+    end
+end
+
+if _G.IsUsableSpell == nil then
+    _G.IsUsableSpell = C_Spell.IsSpellUsable
+end
+
+if _G.IsSpellInRange == nil then
+    _G.IsSpellInRange = function( spellID, unit )
+        local inRange = C_Spell.IsSpellInRange( spellID, unit )
+        if inRange == nil then return nil end
+        return inRange and 1 or 0
+    end
+end
+
+if _G.GetSpellCharges == nil then
+    _G.GetSpellCharges = function( spellID )
+        local info = C_Spell.GetSpellCharges( spellID )
+        if not info then return nil end
+        local maxCharges = midnightAccessible( info.maxCharges ) and info.maxCharges or 1
+        if not midnightAccessible( info.currentCharges ) then
+            if info.isActive == false then return maxCharges, maxCharges, 0, 0, 1 end
+            return 0, maxCharges, nil, nil, 1
+        end
+        return info.currentCharges, maxCharges,
+            midnightAccessible( info.cooldownStartTime ) and info.cooldownStartTime or nil,
+            midnightAccessible( info.cooldownDuration ) and info.cooldownDuration or nil,
+            midnightAccessible( info.chargeModRate ) and info.chargeModRate or 1
+    end
+end
+
+if _G.GetSpellBaseCooldown == nil then
+    _G.GetSpellBaseCooldown = function( spellID )
+        local info = C_Spell.GetSpellCooldown( spellID )
+        if info and midnightAccessible( info.duration ) then
+            return info.duration * 1000, 1500
+        end
+        return 0, 1500
+    end
+end
+
+if _G.IsPlayerSpell == nil then
+    _G.IsPlayerSpell = function( spellID )
+        return C_SpellBook.IsSpellKnown( spellID )
+    end
+end
+
+if _G.IsSpellKnown == nil then
+    _G.IsSpellKnown = function( spellID, isPetSpell )
+        if isPetSpell then
+            return C_SpellBook.IsSpellKnown( spellID, Enum.SpellBookSpellBank.Pet )
+        end
+        return C_SpellBook.IsSpellKnown( spellID )
+    end
+end
+
+if _G.IsSpellKnownOrOverridesKnown == nil then
+    _G.IsSpellKnownOrOverridesKnown = function( spellID )
+        return C_SpellBook.IsSpellKnownOrInSpellBook( spellID )
+    end
+end
+
+if _G.GetSpellDescription == nil and C_Spell and C_Spell.GetSpellDescription then
+    _G.GetSpellDescription = C_Spell.GetSpellDescription
+end
+
+if _G.GetClassInfo == nil and C_CreatureInfo and C_CreatureInfo.GetClassInfo then
+    _G.GetClassInfo = function( classID )
+        local info = C_CreatureInfo.GetClassInfo( classID )
+        if info then return info.className, info.classFile end
+    end
+end
+
+if _G.GetSpecialization == nil and C_SpecializationInfo then
+    _G.GetSpecialization = C_SpecializationInfo.GetSpecialization
+end
+
+if _G.GetSpecializationInfo == nil and C_SpecializationInfo then
+    _G.GetSpecializationInfo = C_SpecializationInfo.GetSpecializationInfo
+end
+
+if _G.GetActionInfo == nil and C_ActionBar and C_ActionBar.GetActionInfo then
+    _G.GetActionInfo = C_ActionBar.GetActionInfo
+end
+
+-- AuraUtil.ForEachAura raises "Auras cannot be accessed when secret" while
+-- a unit's auras are restricted; never let that abort the caller.
+local function SafeForEachAura( unit, filter, _, fn, _ )
+    return pcall( AuraUtil.ForEachAura, unit, filter, nil, fn, true )
+end
+
 local buildStr, _, _, buildNum = GetBuildInfo()
 
 Hekili.CurrentBuild = buildNum
@@ -47,10 +188,10 @@ Hekili.IsMidnight = function()
     return buildNum >= 120000
 end
 
-Hekili.BuiltFor = 110200
+Hekili.BuiltFor = 120107
 Hekili.GameBuild = buildStr
 
-ns.PTR = buildNum > 110200
+ns.PTR = buildNum > 110200 and buildNum < 120000
 Hekili.IsPTR = ns.PTR
 
 ns.Patrons = "|cFFFFD100Current Status|r\n\n"
@@ -295,10 +436,15 @@ function Hekili:SaveDebugSnapshot( dispName )
 
             local longestKey, longestName = 0, 0
 
-            AuraUtil.ForEachAura( "player", "HELPFUL", nil, function( aura )
-                if aura.isFromPlayerOrPlayerPet then
-                    local model = class.auras[ aura.spellId ]
-                    local key = model and model.key or formatKey( aura.name )
+            SafeForEachAura( "player", "HELPFUL", nil, function( aura )
+                if midnightAccessible( aura.isFromPlayerOrPlayerPet ) and aura.isFromPlayerOrPlayerPet then
+                    local spellId = aura.spellId
+                if spellId ~= nil and not midnightAccessible( spellId ) then spellId = -1 end
+                local applications = midnightAccessible( aura.applications ) and aura.applications or 0
+                local expirationTime = midnightAccessible( aura.expirationTime ) and aura.expirationTime or 0
+                local auraName = midnightAccessible( aura.name ) and aura.name or "Unknown"
+                local model = class.auras[ spellId ]
+                    local key = model and model.key or formatKey( auraName )
 
                     local offset = 0
                     local newKey = key
@@ -312,17 +458,17 @@ function Hekili:SaveDebugSnapshot( dispName )
 
                     pbOrder[ #pbOrder + 1 ] = key
                     longestKey = max( longestKey, key:len() )
-                    longestName = max( longestName, aura.name:len() )
+                    longestName = max( longestName, auraName:len() )
 
                     playerBuffs[ key ] = {}
                     local elem = playerBuffs[ key ]
 
-                    elem.spellId = aura.spellId
+                    elem.spellId = spellId
                     elem.key = key
-                    elem.name = aura.name
+                    elem.name = auraName
 
-                    elem.count = aura.applications > 0 and aura.applications or 1
-                    elem.remains = aura.expirationTime > 0 and ( aura.expirationTime - now ) or 3600
+                    elem.count = applications > 0 and applications or 1
+                    elem.remains = expirationTime > 0 and ( expirationTime - now ) or 3600
 
                     local scraped = state.auras.player.buff[ model and model.key or key ]
                     if scraped and scraped.applied > 0 then
@@ -357,9 +503,14 @@ function Hekili:SaveDebugSnapshot( dispName )
             local playerDebuffs = {}
             local pdOrder = {}
 
-            AuraUtil.ForEachAura( "player", "HARMFUL", nil, function( aura )
-                local model = class.auras[ aura.spellId ]
-                local key = model and model.key or formatKey( aura.name )
+            SafeForEachAura( "player", "HARMFUL", nil, function( aura )
+                local spellId = aura.spellId
+                if spellId ~= nil and not midnightAccessible( spellId ) then spellId = -1 end
+                local applications = midnightAccessible( aura.applications ) and aura.applications or 0
+                local expirationTime = midnightAccessible( aura.expirationTime ) and aura.expirationTime or 0
+                local auraName = midnightAccessible( aura.name ) and aura.name or "Unknown"
+                local model = class.auras[ spellId ]
+                local key = model and model.key or formatKey( auraName )
 
                 local offset = 0
                 local newKey = key
@@ -372,17 +523,17 @@ function Hekili:SaveDebugSnapshot( dispName )
 
                 pdOrder[ #pdOrder + 1 ] = key
                 longestKey = max( longestKey, key:len() )
-                longestName = max( longestName, aura.name:len() )
+                longestName = max( longestName, auraName:len() )
 
                 playerDebuffs[ key ] = {}
                 local elem = playerDebuffs[ key ]
 
-                elem.spellId = aura.spellId
+                elem.spellId = spellId
                 elem.key = key
-                elem.name = aura.name
+                elem.name = auraName
 
-                elem.count = aura.applications > 0 and aura.applications or 1
-                elem.remains = aura.expirationTime > 0 and ( aura.expirationTime - now ) or 3600
+                elem.count = applications > 0 and applications or 1
+                elem.remains = expirationTime > 0 and ( expirationTime - now ) or 3600
 
                 local scraped = state.auras.player.debuff[ model and model.key or key ]
                 if scraped and scraped.applied > 0 then
@@ -416,9 +567,14 @@ function Hekili:SaveDebugSnapshot( dispName )
             local targetBuffs = {}
             local tbOrder = {}
 
-            AuraUtil.ForEachAura( "target", "HELPFUL", nil, function( aura )
-                local model = class.auras[ aura.spellId ]
-                local key = model and model.key or formatKey( aura.name )
+            SafeForEachAura( "target", "HELPFUL", nil, function( aura )
+                local spellId = aura.spellId
+                if spellId ~= nil and not midnightAccessible( spellId ) then spellId = -1 end
+                local applications = midnightAccessible( aura.applications ) and aura.applications or 0
+                local expirationTime = midnightAccessible( aura.expirationTime ) and aura.expirationTime or 0
+                local auraName = midnightAccessible( aura.name ) and aura.name or "Unknown"
+                local model = class.auras[ spellId ]
+                local key = model and model.key or formatKey( auraName )
 
                 local offset = 0
                 local newKey = key
@@ -431,17 +587,17 @@ function Hekili:SaveDebugSnapshot( dispName )
 
                 tbOrder[ #tbOrder + 1 ] = key
                 longestKey = max( longestKey, key:len() )
-                longestName = max( longestName, aura.name:len() )
+                longestName = max( longestName, auraName:len() )
 
                 targetBuffs[ key ] = {}
                 local elem = targetBuffs[ key ]
 
-                elem.spellId = aura.spellId
+                elem.spellId = spellId
                 elem.key = key
-                elem.name = aura.name
+                elem.name = auraName
 
-                elem.count = aura.applications > 0 and aura.applications or 1
-                elem.remains = aura.expirationTime > 0 and ( aura.expirationTime - now ) or 3600
+                elem.count = applications > 0 and applications or 1
+                elem.remains = expirationTime > 0 and ( expirationTime - now ) or 3600
 
                 local scraped = state.auras.target.buff[ model and model.key or key ]
                 if scraped and scraped.applied > 0 then
@@ -475,10 +631,15 @@ function Hekili:SaveDebugSnapshot( dispName )
             local targetDebuffs = {}
             local tdOrder = {}
 
-            AuraUtil.ForEachAura( "target", "HARMFUL", nil, function( aura )
+            SafeForEachAura( "target", "HARMFUL", nil, function( aura )
                 if aura.isFromPlayerOrPlayerPet then
-                    local model = class.auras[ aura.spellId ]
-                    local key = model and model.key or formatKey( aura.name )
+                    local spellId = aura.spellId
+                if spellId ~= nil and not midnightAccessible( spellId ) then spellId = -1 end
+                local applications = midnightAccessible( aura.applications ) and aura.applications or 0
+                local expirationTime = midnightAccessible( aura.expirationTime ) and aura.expirationTime or 0
+                local auraName = midnightAccessible( aura.name ) and aura.name or "Unknown"
+                local model = class.auras[ spellId ]
+                    local key = model and model.key or formatKey( auraName )
 
                     local offset = 0
                     local newKey = key
@@ -491,17 +652,17 @@ function Hekili:SaveDebugSnapshot( dispName )
 
                     tdOrder[ #tdOrder + 1 ] = key
                     longestKey = max( longestKey, key:len() )
-                    longestName = max( longestName, aura.name:len() )
+                    longestName = max( longestName, auraName:len() )
 
                     targetDebuffs[ key ] = {}
                     local elem = targetDebuffs[ key ]
 
-                    elem.spellId = aura.spellId
+                    elem.spellId = spellId
                     elem.key = key
-                    elem.name = aura.name
+                    elem.name = auraName
 
-                    elem.count = aura.applications > 0 and aura.applications or 1
-                    elem.remains = aura.expirationTime > 0 and ( aura.expirationTime - now ) or 3600
+                    elem.count = applications > 0 and applications or 1
+                    elem.remains = expirationTime > 0 and ( expirationTime - now ) or 3600
 
                     local scraped = state.auras.target.debuff[ model and model.key or key ]
                     if scraped and scraped.applied > 0 then
@@ -649,7 +810,7 @@ function Hekili:SaveDebugSnapshot( dispName )
     -- Limit screenshot to once per login.
     if snapped then
         if Hekili.DB.profile.screenshot and ( not hasScreenshotted or Hekili.ManualSnapshot ) then
-            Screenshot()
+            if type( Screenshot ) == "function" then Screenshot() end
             hasScreenshotted = true
         end
         return true

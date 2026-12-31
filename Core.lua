@@ -705,8 +705,24 @@ function Hekili:GetPredictionFromAPL( dispName, packName, listName, slot, action
     if ( packName == "UseItems" ) then pack = class.itemPack
     else pack = self.DB.profile.packs[ packName ] end
 
-    local packInfo = scripts.PackInfo[ spec.package ]
+    -- The configured package may be missing, belong to another spec, or lack
+    -- this list (stale imported pack). Fall back to the spec module's own
+    -- built-in pack so the display keeps producing suggestions.
+    if module and ( not pack or ( pack.spec and pack.spec ~= specID ) or not pack.lists[ listName ] ) then
+        local builtin = module.packs and next( module.packs )
+        local builtinPack = builtin and self.DB.profile.packs[ builtin ]
+
+        if builtinPack and builtinPack.lists[ listName ] then
+            packName = builtin
+            pack = builtinPack
+        end
+    end
+
+    if not pack then return end
+
+    local packInfo = scripts.PackInfo[ packName ]
     local list = pack.lists[ listName ]
+    if not list then return end
 
     local debug = self.ActiveDebug
 
@@ -778,7 +794,9 @@ function Hekili:GetPredictionFromAPL( dispName, packName, listName, slot, action
                 local ability = class.abilities[ action ]
 
                 if not ability then
-                    if not invalidActionWarnings[ scriptID ] then
+                    -- auto_attack is SimC housekeeping, never a Hekili ability;
+                    -- older saved packs may still contain it. Skip silently.
+                    if action ~= "auto_attack" and not invalidActionWarnings[ scriptID ] then
                         Hekili:Error( "Priority '%s' uses action '%s' ( %s - %d ) that is not found in the abilities table.", packName, action or "unknown", listName, actID )
                         invalidActionWarnings[ scriptID ] = true
                     end
@@ -1441,7 +1459,7 @@ end
 Hekili:ProfileCPU( "GetPredictionFromAPL", Hekili.GetPredictionFromAPL )
 
 
-function Hekili:GetNextPrediction( dispName, packName, slot )
+local function GetNextPredictionImpl( self, dispName, packName, slot )
     local debug = self.ActiveDebug
 
     -- This is the entry point for the prediction engine.
@@ -1512,6 +1530,22 @@ function Hekili:GetNextPrediction( dispName, packName, slot )
     state:SetWhitelist( nil )
     if debug then self:Debug( "Recommendation is %s at %.2f + %.2f.", action or "NO ACTION", state.offset, wait ) end
 
+    return action, wait, depth
+end
+
+function Hekili:GetNextPrediction( dispName, packName, slot )
+    -- The engine yields from inside this call (Hekili:Yield), and Lua 5.1
+    -- cannot yield across a pcall boundary. Only guard direct calls.
+    if coroutine.running() then
+        return GetNextPredictionImpl( self, dispName, packName, slot )
+    end
+
+    local ok, action, wait, depth = pcall( GetNextPredictionImpl, self, dispName, packName, slot )
+    if not ok then
+        self._lastPredictionError = tostring( action )
+        ns.Error( "Recommendation engine error (details in /hekili errors)." )
+        return nil, nil, 0
+    end
     return action, wait, depth
 end
 
@@ -2162,6 +2196,15 @@ function Hekili.Update()
                     else
                         if i < 5 and not hasSnapped and profile.autoSnapshot and InCombatLockdown() and state.level >= 70 and ( dispName == "Primary" or dispName == "AOE" ) then
                             Hekili:Print( "Unable to make recommendation for " .. dispName .. " #" .. i .. "; triggering auto-snapshot..." )
+
+                            -- Also record a compact reason in the error log so
+                            -- /hekili errors (copyable window) explains it.
+                            local packName = state.system.packName or "?"
+                            Hekili:Error( "No %s recommendation (#%d): pack=%s list=default hero=%s listActive=%s",
+                                dispName, i, packName,
+                                tostring( state.hero_tree and state.hero_tree.current ),
+                                tostring( Hekili:IsListActive( packName, "default" ) ) )
+
                             hasSnapped = dispName
                             UI:SetThreadLocked( false )
                             return "AutoSnapshot"

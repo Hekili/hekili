@@ -281,6 +281,11 @@ ns.Specializations = {
         class = "DEMONHUNTER",
         ranged = false
     },
+    [1480] = {
+        key = "devourer",
+        class = "DEMONHUNTER",
+        ranged = true
+    },
     [1467] = {
         key = "devastation",
         class = "EVOKER",
@@ -525,16 +530,49 @@ ns.getHeroTree = function ( heroID )
 end
 
 -- Get the name of the currently active Hero Tree
+local function normalizeHeroName( name )
+    if type( name ) ~= "string" or name == "" then return nil end
+    return ( name:lower():gsub( "[^%w]+", "" ) )
+end
+
 ns.getActiveHeroTreeName = function ()
-    local id = C_ClassTalents and C_ClassTalents.GetActiveHeroTalentSpec()
-    if not id or id == 0 then return "none" end -- 0 is the API return for no tree
-    local tree = ns.HeroTrees[ id ]
-    return tree and tree.name or "none"
+    local fn = C_ClassTalents and C_ClassTalents.GetActiveHeroTalentSpec
+    local id = type( fn ) == "function" and fn() or nil
+
+    if id and id ~= 0 then -- 0 is the API return for no tree
+        local tree = ns.HeroTrees[ id ]
+        if tree then return tree.name end
+    end
+
+    -- Midnight: hero spec IDs change every expansion. When the ID is not in
+    -- our table, read the active subtree's own name from the trait API.
+    -- GetSubTreeInfo takes (subTreeID) or (configID, subTreeID) depending on
+    -- the client build, so try both.
+    if id and id ~= 0 and C_Traits and type( C_Traits.GetSubTreeInfo ) == "function" then
+        local info
+
+        local ok, res = pcall( C_Traits.GetSubTreeInfo, id )
+        if ok and type( res ) == "table" then info = res end
+
+        if not info and C_ClassTalents and type( C_ClassTalents.GetActiveConfigID ) == "function" then
+            local configID = C_ClassTalents.GetActiveConfigID()
+            if configID then
+                ok, res = pcall( C_Traits.GetSubTreeInfo, configID, id )
+                if ok and type( res ) == "table" then info = res end
+            end
+        end
+
+        local name = normalizeHeroName( info and info.name )
+        if name then return name end
+    end
+
+    return "none"
 end
 
 -- Get the key talent from the currently active Hero Tree (with per-spec support)
 ns.getActiveHeroTreeKeyTalent = function ()
-    local id = C_ClassTalents and C_ClassTalents.GetActiveHeroTalentSpec()
+    local fn = C_ClassTalents and C_ClassTalents.GetActiveHeroTalentSpec
+    local id = type( fn ) == "function" and fn() or nil
     if not id then return nil end
 
     local tree = ns.HeroTrees[ id ]

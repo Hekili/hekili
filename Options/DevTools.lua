@@ -419,12 +419,12 @@ local function SkeletonHandler( self, event, unit, ... )
             ability.id = spellID
             ability.cast = true
 
-            local _, duration = GetSpellCooldown( spellID )
-            if duration and duration > 1.5 then
+            local duration = ns.SecretOr( select( 2, GetSpellCooldown( spellID ) ), 0 )
+            if duration > 1.5 then
                 ability.cooldown = math.floor( duration + 0.5 )
             end
 
-            local _, maxCharges = GetSpellCharges( spellID )
+            local maxCharges = ns.SecretOr( select( 2, GetSpellCharges( spellID ) ), 0 )
             if maxCharges and maxCharges > 1 then
                 ability.charges = maxCharges
             end
@@ -801,14 +801,17 @@ function SkeletonGen:PrepareSpecData()
     end
 
     -- 4. Spellbook Abilities
-    for tab = 1, GetNumSpellTabs() do
+    -- The pre-11.0 spellbook globals are deprecated; skip this section on
+    -- clients that no longer provide them rather than erroring.
+    local hasSpellbook = GetNumSpellTabs and GetSpellTabInfo and GetSpellBookItemName and GetSpellBookItemInfo
+    for tab = 1, hasSpellbook and GetNumSpellTabs() or 0 do
         local _, _, offset, count = GetSpellTabInfo( tab )
         for i = 1, count do
             local index = offset + i
             local name = GetSpellBookItemName( index, "spell" )
             local _, _, spellID = GetSpellBookItemInfo( index, "spell" )
 
-            if name and spellID and not IsPassiveSpell( spellID ) and IsPlayerSpell( spellID ) then
+            if name and spellID and not IsPassiveSpell( spellID ) and IsPlayerSpell and IsPlayerSpell( spellID ) then
                 local token = "s" .. spellID
                 local ability = self.abilities[ token ] or {}
                 ability.id = spellID
@@ -1205,7 +1208,10 @@ function Hekili:StartSkeletonListener()
     listener:RegisterEvent( "SPELLS_CHANGED" )
     listener:RegisterEvent( "UNIT_AURA" )
     listener:RegisterEvent( "UNIT_SPELLCAST_SUCCEEDED" )
-    listener:RegisterEvent( "COMBAT_LOG_EVENT_UNFILTERED" )
+    -- Midnight: combat log events are not accessible to addons.
+    if not ( Hekili.IsMidnight and Hekili.IsMidnight() ) then
+        listener:RegisterEvent( "COMBAT_LOG_EVENT_UNFILTERED" )
+    end
 
     listener:SetScript( "OnEvent", ns.SkeletonHandler )
 

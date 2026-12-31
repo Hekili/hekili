@@ -421,7 +421,7 @@ do
                 for unit, guid in pairs( npGUIDs ) do
                     local npcid = tonumber( guid:match( "(%d+)-%x-$" ) or 0 )
 
-                    if UnitExists( unit ) and not UnitIsDead( unit ) and UnitCanAttack( "player", unit ) and UnitInPhase( unit ) and ( UnitHealth( unit ) > 1 or TargetDummies[ npcid ] ) and ( not inGroup or not FriendCheck( unit ) ) and ( UnitIsPVP( "player" ) or not UnitIsPlayer( unit ) ) then
+                    if UnitExists( unit ) and not UnitIsDead( unit ) and UnitCanAttack( "player", unit ) and UnitInPhase( unit ) and ( ns.SecretOr( UnitHealth( unit ), 0 ) > 1 or TargetDummies[ npcid ] ) and ( not inGroup or not FriendCheck( unit ) ) and ( UnitIsPVP( "player" ) or not UnitIsPlayer( unit ) ) then
                         local excluded = not UnitIsUnit( unit, "target" )
                         local _, range = nil, -1
 
@@ -479,7 +479,7 @@ do
                             count = count + 1
                             counted[ guid ] = true
 
-                            local moving = GetUnitSpeed( unit ) > 0
+                            local moving = ns.SecretOr( GetUnitSpeed( unit ), 0 ) > 0
 
                             if not moving then
                                 stationary = stationary + 1
@@ -498,7 +498,7 @@ do
                     if guid and counted[ guid ] == nil then
                         local npcid = tonumber( guid:match( "(%d+)-%x-$" ) or 0 )
 
-                        if UnitExists( unit ) and not UnitIsDead( unit ) and UnitCanAttack( "player", unit ) and UnitAffectingCombat( unit ) and UnitInPhase( unit ) and ( UnitHealth( unit ) > 1 or TargetDummies[ npcid ] ) and ( not inGroup or not FriendCheck( unit ) ) and ( UnitIsPVP( "player" ) or not UnitIsPlayer( unit ) ) then
+                        if UnitExists( unit ) and not UnitIsDead( unit ) and UnitCanAttack( "player", unit ) and UnitAffectingCombat( unit ) and UnitInPhase( unit ) and ( ns.SecretOr( UnitHealth( unit ), 0 ) > 1 or TargetDummies[ npcid ] ) and ( not inGroup or not FriendCheck( unit ) ) and ( UnitIsPVP( "player" ) or not UnitIsPlayer( unit ) ) then
                             local excluded = not UnitIsUnit( unit, "target" )
 
                             local _, range = nil, -1
@@ -545,7 +545,7 @@ do
                                 count = count + 1
                                 counted[ guid ] = true
 
-                                local moving = GetUnitSpeed( unit ) > 0
+                                local moving = ns.SecretOr( GetUnitSpeed( unit ), 0 ) > 0
 
                                 if not moving then
                                     stationary = stationary + 1
@@ -609,7 +609,9 @@ do
                         count = count + 1
                         counted[ guid ] = true
 
-                        local moving = unit and GetUnitSpeed( unit ) > 0
+                        -- GetUnitSpeed is secret in restricted combat; a secret
+                        -- must never be compared. Treat unknown as stationary.
+                        local moving = unit and ns.SecretOr( GetUnitSpeed( unit ), 0 ) > 0
 
                         if not moving then
                             stationary = stationary + 1
@@ -629,7 +631,7 @@ do
                 count = count + 1
                 counted[ targetGUID ] = true
 
-                local moving = GetUnitSpeed( "target" ) > 0
+                local moving = ns.SecretOr( GetUnitSpeed( "target" ), 0 ) > 0
 
                 if not moving then
                     stationary = stationary + 1
@@ -808,7 +810,7 @@ ns.trackDebuff = function( spell, target, time, application, snapshotHaste )
         local model = class.auras[ spell ]
 
         if model and snapshotHaste then
-            debuff.haste = 100 / ( 100 + GetHaste() )
+            debuff.haste = 100 / ( 100 + ns.SecretOr( GetHaste(), 0 ) )
             debuff.next_tick = time + ( model.base_tick_time or model.tick_time ) * debuff.haste
         else
             debuff.haste = -1
@@ -1097,7 +1099,7 @@ do
             special = nil
         end
 
-        if not special and not Hekili.DB.profile.enabled or not Hekili:IsValidSpec() then
+        if not Hekili.DB or not special and not Hekili.DB.profile.enabled or not Hekili:IsValidSpec() then
             return
         end
 
@@ -1184,6 +1186,94 @@ do
     local DEFAULT_TTD = 30
     local FOREVER = 300
     local TRIVIAL = 5
+
+    -- Group DPS from Blizzard's damage meter. Midnight removed combat log
+    -- access, so this is the only sanctioned damage source (Details reads it
+    -- the same way). Returns nil when unavailable or secret in combat.
+    ns.GetDamageMeterDps = function ()
+        if not C_DamageMeter then return nil end
+
+        local isAvailable = C_DamageMeter.IsDamageMeterAvailable
+        if type( isAvailable ) == "function" then
+            local ok, available = pcall( isAvailable )
+            if not ok or not available then return nil end
+        end
+
+        local sessionTypes = Enum and Enum.DamageMeterSessionType
+        local meterTypes = Enum and Enum.DamageMeterType
+        if not sessionTypes or not meterTypes or not meterTypes.DamageDone then return nil end
+
+        local sessionType = sessionTypes.Current or sessionTypes[ 1 ]
+
+        local duration
+        local getDuration = C_DamageMeter.GetSessionDurationSeconds
+        if type( getDuration ) == "function" then
+            local ok, seconds = pcall( getDuration, sessionType )
+            duration = ok and ns.SecretOr( seconds, nil ) or nil
+        end
+        if not duration or duration < 3 then return nil end
+
+        local session
+        local getSession = C_DamageMeter.GetCombatSessionFromType
+        if type( getSession ) == "function" then
+            local ok, result = pcall( getSession, sessionType, meterTypes.DamageDone )
+            if ok and type( result ) == "table" then session = result end
+        end
+
+        if not session then
+            local getCurrent = C_DamageMeter.GetCurrentCombatSession
+            if type( getCurrent ) == "function" then
+                local ok, result = pcall( getCurrent, meterTypes.DamageDone )
+                if ok and type( result ) == "table" then session = result end
+            end
+        end
+
+        if not session then return nil end
+
+        local sources = session.combatSources
+        if type( sources ) ~= "table" or not ns.Accessible( sources ) then return nil end
+
+        local total = 0
+        for _, source in ipairs( sources ) do
+            if type( source ) == "table" then
+                local amount = ns.SecretOr( source.totalAmount, nil )
+                if amount then total = total + amount end
+            end
+        end
+
+        if total <= 0 then return nil end
+        return total / duration
+    end
+
+    -- Health-percent-per-second damage rate implied by the meter, split over
+    -- the current number of enemies. nil when no meter data is available.
+    ns.GetMeterRatePct = function ( unit )
+        local dps = ns.GetDamageMeterDps()
+        if not dps then return nil end
+
+        local maxHealth = ns.SecretOr( UnitHealthMax( unit or "target" ), nil )
+        if not maxHealth or maxHealth <= 0 then return nil end
+
+        local targets = max( 1, ( Hekili.GetNumTargets and Hekili:GetNumTargets() ) or 1 )
+        return ( dps / maxHealth ) * 100 / targets
+    end
+
+    -- Exposed for debugging and tests (e.g. /hekili devtools dumps).
+    Hekili.GetDamageMeterDps = ns.GetDamageMeterDps
+    Hekili.GetMeterRatePct = ns.GetMeterRatePct
+
+    -- Best available rate: sampled health deltas when they are reliable,
+    -- otherwise the damage meter estimate.
+    local function BestRate( enemy, unit )
+        local rate = enemy.rate or 0
+
+        if enemy.n < 3 or rate == 0 then
+            local meter = ns.GetMeterRatePct( unit )
+            if meter and meter > rate then rate = meter end
+        end
+
+        return rate
+    end
 
     local function UpdateEnemy(guid, healthPct, unit, time)
         local enemy = db[ guid ]
@@ -1291,20 +1381,22 @@ do
             return default
         end
 
+        local rate = BestRate( enemy, unit )
+
         -- Don't have enough data to predict yet.
-        if enemy.n < 3 or enemy.rate == 0 then
+        if rate <= 0 then
             return default, enemy.n
         end
 
-        local health, healthMax = UnitHealth(unit), UnitHealthMax(unit)
-        health = health + UnitGetTotalAbsorbs(unit)
+        local health, healthMax = ns.SecretOr( UnitHealth(unit), 0 ), ns.SecretOr( UnitHealthMax(unit), 0 )
+        health = health + ns.SecretOr( UnitGetTotalAbsorbs(unit), 0 )
         local healthPct = health / healthMax
 
         if healthPct == 0 then
             return 1, enemy.n
         end
 
-        return ceil(healthPct / enemy.rate), enemy.n
+        return ceil(healthPct / rate), enemy.n
     end
 
     function Hekili:GetTimeToPct( unit, percent )
@@ -1320,19 +1412,21 @@ do
         local enemy = db[ guid ]
         if not enemy then return default end
 
-        local health, healthMax = UnitHealth( unit ), UnitHealthMax( unit )
+        local health, healthMax = ns.SecretOr( UnitHealth( unit ), 0 ), ns.SecretOr( UnitHealthMax( unit ), 0 )
         local healthPct = health / healthMax
 
         if healthPct <= percent then return 0, enemy.n end
 
-        health = health + UnitGetTotalAbsorbs( unit )
+        health = health + ns.SecretOr( UnitGetTotalAbsorbs( unit ), 0 )
         healthPct = health / healthMax
 
-        if enemy.n < 3 or enemy.rate == 0 then
+        local rate = BestRate( enemy, unit )
+
+        if rate <= 0 then
             return default, enemy.n
         end
 
-        return ceil( ( healthPct - percent ) / enemy.rate ), enemy.n
+        return ceil( ( healthPct - percent ) / rate ), enemy.n
     end
 
     function Hekili:GetTimeToPctByGUID( guid, percent )
@@ -1347,14 +1441,16 @@ do
         local enemy = db[ guid ]
         if not enemy then return default end
 
-        if enemy.n < 3 or enemy.rate == 0 then
+        local rate = BestRate( enemy, enemy.unit )
+
+        if rate <= 0 then
             return default, enemy.n
         end
 
         local healthPct = enemy.lastHealth
         if healthPct <= percent then return FOREVER, enemy.n end
 
-        return ceil( ( healthPct - percent ) / enemy.rate ), enemy.n
+        return ceil( ( healthPct - percent ) / rate ), enemy.n
     end
 
     function Hekili:GetGreatestTTD()
@@ -1571,13 +1667,13 @@ do
             local guid = UnitGUID(unit)
 
             if guid and not seen[guid] then
-                if db[ guid ] and ( not UnitExists(unit) or UnitIsDead(unit) or not UnitCanAttack("player", unit) or ( UnitHealth(unit) <= 1 and UnitHealthMax(unit) > 1 ) ) then
+                if db[ guid ] and ( not UnitExists(unit) or UnitIsDead(unit) or not UnitCanAttack("player", unit) or ( ns.SecretOr( UnitHealth(unit), 0 ) <= 1 and ns.SecretOr( UnitHealthMax(unit), 0 ) > 1 ) ) then
                     EliminateEnemy( guid )
                     -- deletions = deletions + 1
                 else
-                    local health, healthMax = UnitHealth(unit), UnitHealthMax(unit)
-                    health = health + UnitGetTotalAbsorbs(unit)
-                    healthMax = max( 1, healthMax )
+                    local health, healthMax = ns.SecretOr( UnitHealth(unit), 0 ), ns.SecretOr( UnitHealthMax(unit), 0 )
+                    health = health + ns.SecretOr( UnitGetTotalAbsorbs(unit), 0 )
+                    healthMax = max( 1, ns.SecretOr( healthMax, 0 ) )
 
                     UpdateEnemy( guid, health / healthMax, unit, now )
                     -- updates = updates + 1
@@ -1591,7 +1687,7 @@ do
                 EliminateEnemy(guid)
                 -- deletions = deletions + 1
             elseif not seen[guid] then
-                local health, healthMax = UnitHealth(unit), UnitHealthMax(unit)
+                local health, healthMax = ns.SecretOr( UnitHealth(unit), 0 ), ns.SecretOr( UnitHealthMax(unit), 0 )
                 UpdateEnemy(guid, health / healthMax, unit, now)
                 -- updates = updates + 1
             end

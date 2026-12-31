@@ -15,18 +15,80 @@ local GetBuffDataByIndex, GetDebuffDataByIndex = C_UnitAuras.GetBuffDataByIndex,
 local FindAura = AuraUtil.FindAura
 local UnpackAuraData = AuraUtil.UnpackAuraData
 
+-- Midnight secret values: in restricted combat the client hands addons
+-- secret numbers/strings (cooldown windows, aura applications, haste, ...).
+-- Arithmetic, comparison and table indexing on them raise errors, so every
+-- value crossing an API boundary must be checked with canaccessvalue first.
+local canaccessvalue = _G.canaccessvalue
+local issecretvalue = _G.issecretvalue
+
+local function Accessible( v )
+    if v == nil then return true end
+    -- issecretvalue is authoritative: in 12.1.x canaccessvalue alone returns
+    -- true for secret numbers handed out by C functions (observed live), so
+    -- it must never be the only check.
+    if type( issecretvalue ) == "function" then
+        local ok, res = pcall( issecretvalue, v )
+        if ok and res == true then return false end
+        if ok then return true end
+    end
+    if type( canaccessvalue ) ~= "function" then return true end
+    local ok, res = pcall( canaccessvalue, v )
+    return ok and res == true
+end
+
+local function SecretOr( v, fallback )
+    -- Missing values take the fallback as well: callers use the result in
+    -- arithmetic, where a nil would raise just like a secret would.
+    if v == nil or not Accessible( v ) then return fallback end
+    return v
+end
+
+ns.Accessible = Accessible
+ns.SecretOr = SecretOr
+
+local function SanitizeAuraReturns( ... )
+    local n = select( "#", ... )
+    local r = { ... }
+
+    for i = 3, n do
+        if type( r[ i ] ) == "number" and not Accessible( r[ i ] ) then
+            r[ i ] = 0
+        end
+    end
+
+    if n >= 10 and r[ 10 ] ~= nil and not Accessible( r[ 10 ] ) then
+        r[ 10 ] = nil -- spellID
+    end
+
+    return unpack( r, 1, n )
+end
+
 local GetSpellBookItemInfo = function( index, bookType )
     local spellBank = ( bookType == "spell" or bookType == Enum.SpellBookItemType.Spell ) and Enum.SpellBookSpellBank.Player or Enum.SpellBookSpellBank.Pet
     local info = C_SpellBook.GetSpellBookItemInfo(index, spellBank)
     if info then return info.name, info.iconID, info.spellID end
 end
 
+local function SafeUnpackAura( getter, unit, index, filter )
+    -- The getter raises "Auras cannot be accessed when secret" while the
+    -- unit's auras are restricted, and UnpackAuraData may index a secret
+    -- table; both must be guarded.
+    local ok, data = pcall( getter, unit, index, filter )
+    if not ok or not data then return end
+
+    local results = { pcall( UnpackAuraData, data ) }
+    if not results[ 1 ] then return end
+
+    return SanitizeAuraReturns( unpack( results, 2 ) )
+end
+
 ns.UnitBuff = function( unit, index, filter )
-    return UnpackAuraData( GetBuffDataByIndex( unit, index, filter ) )
+    return SafeUnpackAura( GetBuffDataByIndex, unit, index, filter )
 end
 
 ns.UnitDebuff = function( unit, index, filter )
-    return UnpackAuraData( GetDebuffDataByIndex( unit, index, filter ) )
+    return SafeUnpackAura( GetDebuffDataByIndex, unit, index, filter )
 end
 
 
@@ -36,7 +98,8 @@ ns.UnitBuffByID = function( unitToken, spellID, filter )
 
     return FindAura( function( _, _, _, ... )
         local id, isFromPlayerOrPet = select( 10, ... ), select( 13, ... )
-        return id == spellID and ( not playerOrPet or isFromPlayerOrPet )
+        local ok, match = pcall( function() return id == spellID end )
+        return ok and match and ( not playerOrPet or isFromPlayerOrPet )
     end, unitToken, filter )
 end
 
@@ -48,7 +111,8 @@ ns.UnitDebuffByID = function( unitToken, spellID, filter )
 
     return FindAura( function( _, _, _, ... )
         local id, isFromPlayerOrPet = select( 10, ... ), select( 13, ... )
-        return id == spellID and ( not playerOrPet or isFromPlayerOrPet )
+        local ok, match = pcall( function() return id == spellID end )
+        return ok and match and ( not playerOrPet or isFromPlayerOrPet )
     end, unitToken, filter )
 end
 
@@ -406,9 +470,9 @@ function ns.FindLowHpPlayerWithoutBuffByID(id)
 
                 if not buffFound then
                     local player = unitName..numGroupMembers
-                    local Health = (UnitHealth(player))/1000
-                    local HealthMax = (UnitHealthMax(player))/1000
-                    local HealthPercent = (UnitHealth(player)/UnitHealthMax(player))*100
+                    local Health = ns.SecretOr( UnitHealth( player ), 0 ) / 1000
+                    local HealthMax = ns.SecretOr( UnitHealthMax( player ), 0 ) / 1000
+                    local HealthPercent = 100 * ns.SecretOr( UnitHealth( player ), 0 ) / math.max( 1, ns.SecretOr( UnitHealthMax( player ), 0 ) )
 
                     if HealthPercent <= 80 and UnitName(player) then
                         playerWithoutBuff = playerWithoutBuff + 1
@@ -429,9 +493,9 @@ function ns.FindLowHpPlayerWithoutBuffByID(id)
 
                 if not buffFound then
                     local player = unitName..numGroupMembers
-                    local Health = (UnitHealth(player))/1000
-                    local HealthMax = (UnitHealthMax(player))/1000
-                    local HealthPercent = (UnitHealth(player)/UnitHealthMax(player))*100
+                    local Health = ns.SecretOr( UnitHealth( player ), 0 ) / 1000
+                    local HealthMax = ns.SecretOr( UnitHealthMax( player ), 0 ) / 1000
+                    local HealthPercent = 100 * ns.SecretOr( UnitHealth( player ), 0 ) / math.max( 1, ns.SecretOr( UnitHealthMax( player ), 0 ) )
 
                     if HealthPercent <= 80 and UnitName(player) then
                         playerWithoutBuff = playerWithoutBuff + 1
@@ -450,9 +514,9 @@ function ns.FindLowHpPlayerWithoutBuffByID(id)
 
             if not buffFound then
                 local player = "player"
-                local Health = (UnitHealth(player))/1000
-                local HealthMax = (UnitHealthMax(player))/1000
-                local HealthPercent = (UnitHealth(player)/UnitHealthMax(player))*100
+                local Health = ns.SecretOr( UnitHealth( player ), 0 ) / 1000
+                local HealthMax = ns.SecretOr( UnitHealthMax( player ), 0 ) / 1000
+                local HealthPercent = 100 * ns.SecretOr( UnitHealth( player ), 0 ) / math.max( 1, ns.SecretOr( UnitHealthMax( player ), 0 ) )
 
                 if HealthPercent <= 80 then
                     playerWithoutBuff = playerWithoutBuff + 1
@@ -563,7 +627,11 @@ local function FindPlayerAuraByID( id )
     local aura = GetPlayerAuraBySpellID( id )
 
     if aura and aura.name then
-        return aura.name, aura.icon, aura.applications, aura.dispelName, aura.duration, aura.expirationTime, aura.sourceUnit, aura.isStealable, aura.nameplateShowPersonal, aura.spellId, aura.canApplyAura, aura.isBossAura, aura.nameplateShowAll, aura.timeMod, unpack( aura.points )
+        local points = aura.points
+        if type( points ) == "table" and Accessible( points ) then
+            return aura.name, aura.icon, SecretOr( aura.applications, 0 ), aura.dispelName, SecretOr( aura.duration, 0 ), SecretOr( aura.expirationTime, 0 ), aura.sourceUnit, aura.isStealable, aura.nameplateShowPersonal, Accessible( aura.spellId ) and aura.spellId or nil, aura.canApplyAura, aura.isBossAura, aura.nameplateShowAll, SecretOr( aura.timeMod, 0 ), unpack( points )
+        end
+        return aura.name, aura.icon, SecretOr( aura.applications, 0 ), aura.dispelName, SecretOr( aura.duration, 0 ), SecretOr( aura.expirationTime, 0 ), aura.sourceUnit, aura.isStealable, aura.nameplateShowPersonal, Accessible( aura.spellId ) and aura.spellId or nil, aura.canApplyAura, aura.isBossAura, aura.nameplateShowAll, SecretOr( aura.timeMod, 0 )
     end
 end
 ns.FindPlayerAuraByID = FindPlayerAuraByID
@@ -598,7 +666,7 @@ function ns.GetUnpackedSpellInfo( spellID )
 
     local spellInfo = GetSpellInfo(spellID);
     if spellInfo then
-        return spellInfo.name, nil, spellInfo.iconID, spellInfo.castTime, spellInfo.minRange, spellInfo.maxRange, spellInfo.spellID, spellInfo.originalIconID;
+        return spellInfo.name, nil, SecretOr( spellInfo.iconID, nil ), SecretOr( spellInfo.castTime, 0 ), SecretOr( spellInfo.minRange, 0 ), SecretOr( spellInfo.maxRange, 0 ), SecretOr( spellInfo.spellID, nil ), SecretOr( spellInfo.originalIconID, nil );
     end
 end
 
@@ -669,24 +737,28 @@ do
         if reverse then
             for i = #data.lines, 1, -1 do
                 local line = data.lines[ i ]
+                -- Tooltip text can be a secret string in restricted combat;
+                -- matching or comparing it would raise. Treat it as empty.
+                local leftText = ns.SecretOr( line.leftText, "" )
                 if type( str ) == "table" then
                     for _, seek in ipairs( str ) do
-                        if ( useMatch and line.leftText:match( seek ) ) or ( not useMatch and line.leftText == seek ) then return true end
+                        if ( useMatch and leftText:match( seek ) ) or ( not useMatch and leftText == seek ) then return true end
                     end
                 else
-                    if ( useMatch and line.leftText:match( str ) ) or ( not useMatch and line.leftText == str ) then return true end
+                    if ( useMatch and leftText:match( str ) ) or ( not useMatch and leftText == str ) then return true end
                 end
             end
             return false
         end
 
         for _, line in ipairs( data ) do
+            local leftText = ns.SecretOr( line.leftText, "" )
             if type( str ) == "table" then
                 for _, seek in ipairs( str ) do
-                    if ( useMatch and line.leftText:match( seek ) ) or ( not useMatch and line.leftText == seek ) then return true end
+                    if ( useMatch and leftText:match( seek ) ) or ( not useMatch and leftText == seek ) then return true end
                 end
             else
-                if ( useMatch and line.leftText:match( str ) ) or ( not useMatch and line.leftText == str ) then return true end
+                if ( useMatch and leftText:match( str ) ) or ( not useMatch and leftText == str ) then return true end
             end
         end
 
@@ -892,6 +964,15 @@ do
     local db = {}
 
     local function AddTexString( name, file, width, height, left, right, top, bottom )
+        -- Midnight atlases can be missing or return partial info; never let a
+        -- nil field raise inside format (that aborts the whole options file).
+        if type( file ) ~= "string" or type( width ) ~= "number" or type( height ) ~= "number"
+            or type( left ) ~= "number" or type( right ) ~= "number"
+            or type( top ) ~= "number" or type( bottom ) ~= "number"
+            or right == left or bottom == top then
+            return
+        end
+
         local pctWidth = right - left
         local realWidth = width / pctWidth
         local lPoint = left * realWidth
@@ -913,9 +994,12 @@ do
         end
 
         local a = C_Texture.GetAtlasInfo( atlas )
-        if not a then return atlas end
+        -- Atlas may be missing or renamed in a given client; never leak the
+        -- raw atlas token into user-visible labels as if it were a name.
+        if not a then return "" end
 
         AddTexString( atlas, a.file, a.width, a.height, a.leftTexCoord, a.rightTexCoord, a.topTexCoord, a.bottomTexCoord )
+        if not db[ atlas ] then return "" end
         return GetTexString( atlas, width, height, x, y, r, g, b )
     end
 
@@ -1090,4 +1174,18 @@ do
         Dirty = marked,
         Cleaned = pool
     }
+end
+
+-- Midnight compatibility: legacy aura globals were deprecated in favor of
+-- C_UnitAuras. Parts of Hekili and some class modules still call them
+-- directly; install the modern equivalents only when the client dropped them.
+if _G.UnitBuff == nil then _G.UnitBuff = ns.UnitBuff end
+if _G.UnitDebuff == nil then _G.UnitDebuff = ns.UnitDebuff end
+
+-- Reads a single statistic through a possibly-missing, possibly-secret API.
+-- Returns the fallback when the function no longer exists or the value is
+-- secret (restricted combat), so callers never do arithmetic on nil/secrets.
+function ns.StatNum( fn, ... )
+    if type( fn ) ~= "function" then return 0 end
+    return ns.SecretOr( fn( ... ), 0 )
 end

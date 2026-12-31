@@ -715,7 +715,8 @@ function Event.ADDON_LOADED(event, arg1)
 end
 
 for event in pairs(Event) do
-    EventFrame:RegisterEvent(event)
+    -- Midnight: some legacy events no longer exist and RegisterEvent raises.
+    pcall(EventFrame.RegisterEvent, EventFrame, event)
 end
 
 

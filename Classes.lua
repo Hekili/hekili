@@ -1236,7 +1236,14 @@ function Hekili:RestoreDefaults()
     for k, v in pairs( class.packs ) do
         local existing = rawget( p.packs, k )
 
-        if not existing or not existing.version or existing.version ~= v.version then
+        -- Content signature: version numbers are dates and can repeat across
+        -- rebuilds, so compare the actual import string as well. Without this
+        -- a saved pack from an older build with the same version is kept
+        -- forever (missing lists, stale actions).
+        local signature = #v.import .. ":" .. v.import:sub( 1, 24 ) .. ":" .. v.import:sub( -24 )
+
+        if not existing or not existing.version or existing.version ~= v.version
+            or existing.signature ~= signature then
             local data = self.DeserializeActionPack( v.import )
 
             if data and type( data ) == "table" then
@@ -1244,8 +1251,9 @@ function Hekili:RestoreDefaults()
                 data.payload.version = v.version
                 data.payload.date = v.version
                 data.payload.builtIn = true
+                data.payload.signature = signature
 
-                if not existing or not existing.version or existing.version < v.version then
+                if not existing or not existing.version or existing.version <= v.version then
                     insert( changed, k )
                 else
                     insert( reverted, k )

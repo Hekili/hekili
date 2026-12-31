@@ -27,7 +27,14 @@ local GetSpecializationInfo = C_SpecializationInfo.GetSpecializationInfo
 local GetSpellCooldown = function(spellID)
     local spellCooldownInfo = C_Spell.GetSpellCooldown(spellID);
     if spellCooldownInfo then
-        return spellCooldownInfo.startTime, spellCooldownInfo.duration, spellCooldownInfo.isEnabled, spellCooldownInfo.modRate;
+        local startTime, duration = spellCooldownInfo.startTime, spellCooldownInfo.duration
+        if not ns.Accessible( startTime ) or not ns.Accessible( duration ) then
+            if spellCooldownInfo.isActive == false then
+                return 0, 0, true, 1
+            end
+            return GetTime(), 1, true, 1
+        end
+        return startTime, duration, spellCooldownInfo.isEnabled, ns.SecretOr( spellCooldownInfo.modRate, 1 );
     end
 end
 
@@ -73,7 +80,11 @@ local function GenericOnEvent( self, event, ... )
     for i, handler in ipairs( eventHandlers ) do
         local key = event .. "_" .. i
         local start = debugprofilestop()
-        handler( event, ... )
+        local ok, err = pcall( handler, event, ... )
+        if not ok then
+            Hekili._lastEventError = tostring( err )
+            ns.Error( "Event handler error in %s (details in /hekili errors).", event )
+        end
         local finish = debugprofilestop()
 
         handlerCount[ key ] = ( handlerCount[ key ] or 0 ) + 1
@@ -95,7 +106,11 @@ local function UnitSpecificOnEvent( self, event, unit, ... )
         for i, handler in ipairs( eventHandlers ) do
             local key = event .. "_" .. unit .. "_" .. i
             local start = debugprofilestop()
-            handler( event, unit, ... )
+            local ok, err = pcall( handler, event, unit, ... )
+            if not ok then
+                Hekili._lastEventError = tostring( err )
+                ns.Error( "Unit event handler error in %s.", event )
+            end
             local finish = debugprofilestop()
 
             handlerCount[ key ] = ( handlerCount[ key ] or 0 ) + 1
@@ -116,7 +131,11 @@ function ns.StartEventHandler()
 
     events:SetScript( "OnUpdate", function( self, elapsed )
         if Hekili.PendingSpecializationChange then
-            Hekili:SpecializationChanged()
+            local ok, err = pcall( Hekili.SpecializationChanged, Hekili )
+            if not ok then
+                Hekili._lastEventError = tostring( err )
+                ns.Error( "SpecializationChanged error (details in /hekili errors)." )
+            end
             Hekili.PendingSpecializationChange = false
             -- Spec updates are expensive; exit and do other work in the next frame.
             return
@@ -126,7 +145,11 @@ function ns.StartEventHandler()
             for i, handler in pairs( handlers.FRAME_UPDATE ) do
                 local key = "FRAME_UPDATE_" .. i
                 local start = debugprofilestop()
-                handler( event, elapsed )
+                local ok, err = pcall( handler, event, elapsed )
+                if not ok then
+                    Hekili._lastEventError = tostring( err )
+                    ns.Error( "FRAME_UPDATE handler error (details in /hekili errors)." )
+                end
                 local finish = debugprofilestop()
 
                 handlerCount[ key ] = ( handlerCount[ key ] or 0 ) + 1
@@ -155,12 +178,76 @@ end
 
 Hekili.EventSources = {}
 
+-- Frame:RegisterEvent is a protected call in Midnight: registering during
+-- combat lockdown (e.g. /reload in combat) raises ADDON_ACTION_FORBIDDEN,
+-- which pcall cannot suppress. Never attempt a registration in combat;
+-- queue it and flush when combat ends.
+local pendingRegistrations = {}
+local flushTicker
+
+function ns.FlushRegistrations()
+    if InCombatLockdown() then return end
+
+    for i = #pendingRegistrations, 1, -1 do
+        local item = pendingRegistrations[ i ]
+
+        if item.fn() then
+            remove( pendingRegistrations, i )
+        else
+            -- Unknown/removed events never succeed; give up after a while
+            -- instead of retrying for the rest of the session.
+            item.tries = item.tries + 1
+            if item.tries >= 15 then remove( pendingRegistrations, i ) end
+        end
+    end
+
+    if #pendingRegistrations == 0 and flushTicker then
+        flushTicker:Cancel()
+        flushTicker = nil
+    end
+end
+
+local function queueRegistration( fn )
+    pendingRegistrations[ #pendingRegistrations + 1 ] = { fn = fn, tries = 0 }
+
+    -- Poll only while work is queued, and only act once combat ends: the
+    -- regen event itself may have been deferred during a combat-locked load.
+    if not flushTicker then
+        flushTicker = C_Timer.NewTicker( 2, function()
+            ns.FlushRegistrations()
+        end )
+    end
+end
+
+local function tryRegistration( fn )
+    if InCombatLockdown() then
+        queueRegistration( fn )
+        return false
+    end
+
+    if fn() then return true end
+
+    return false
+end
+
+-- Midnight (12.0.0): the combat log events are no longer accessible to
+-- addons; attempting to register them fires ADDON_ACTION_FORBIDDEN, which
+-- pcall cannot suppress. Never attempt them on Midnight.
+local forbiddenEvents = {}
+
+if Hekili.IsMidnight and Hekili.IsMidnight() then
+    forbiddenEvents.COMBAT_LOG_EVENT_UNFILTERED = true
+    forbiddenEvents.COMBAT_LOG_EVENT = true
+end
+
 ns.RegisterEvent = function( event, handler )
 
     handlers[ event ] = handlers[ event ] or {}
     insert( handlers[ event ], handler )
 
-    if event ~= "FRAME_UPDATE" then events:RegisterEvent( event ) end
+    if event ~= "FRAME_UPDATE" and not forbiddenEvents[ event ] then
+        tryRegistration( function() return pcall( events.RegisterEvent, events, event ) end )
+    end
 
     local key = event .. "_" .. #handlers[event]
     Hekili:ProfileCPU( key, handler )
@@ -183,7 +270,7 @@ ns.UnregisterEvent = function( event, handler )
         end
     end
 
-    if #hands == 0 then events:UnregisterEvent( event ) end
+    if #hands == 0 then pcall( events.UnregisterEvent, events, event ) end
 end
 local UnregisterEvent = ns.UnregisterEvent
 
@@ -208,7 +295,7 @@ ns.RegisterUnitEvent = function( event, unit1, unit2, handler )
     local file, line = stack:match([[Hekili/(.-)"%]:(%d+)]])
     Hekili.EventSources[ event .. "_" .. unit1 .. "_" .. #unitFrame.events[ event ] ] = file and ( file .. ":" .. ( line or 0 ) ) or stack:match( "^(.*)\n" )
 
-    unitFrame:RegisterUnitEvent( event, unit1 )
+    tryRegistration( function() return pcall( unitFrame.RegisterUnitEvent, unitFrame, event, unit1 ) end )
     Hekili:ProfileCPU( event .. "_" .. unit1 .. "_" .. #unitFrame.events[ event ], handler )
 
     if unit2 then
@@ -226,7 +313,7 @@ ns.RegisterUnitEvent = function( event, unit1, unit2, handler )
 
         Hekili.EventSources[ event .. "_" .. unit2 .. "_" .. #unitFrame.events[ event ] ] = file and ( file .. ":" .. ( line or 0 ) ) or stack:match( "^(.*)\n" )
 
-        unitFrame:RegisterUnitEvent( event, unit2 )
+        tryRegistration( function() return pcall( unitFrame.RegisterUnitEvent, unitFrame, event, unit2 ) end )
         Hekili:ProfileCPU( event .. "_" .. unit2 .. "_" .. #unitFrame.events[ event ], handler )
     end
 end
@@ -249,10 +336,22 @@ end
 ns.FeignEvent = function( event, ... )
     local eventHandlers = handlers[ event ]
 
-    if not eventHandlers then return end
+    if eventHandlers then
+        for i, handler in pairs( eventHandlers ) do
+            handler( event, ... )
+        end
+    end
 
-    for i, handler in pairs( eventHandlers ) do
-        handler( event, ... )
+    -- Also dispatch unit events (e.g. UNIT_SPELLCAST_SUCCEEDED("player", ...))
+    -- so cast/aura events can be feigned for debugging and tests.
+    local unit = ...
+    local unitFrame = unit and unitHandlers[ unit ]
+    local unitEventHandlers = unitFrame and unitFrame.events[ event ]
+
+    if unitEventHandlers then
+        for i, handler in pairs( unitEventHandlers ) do
+            handler( event, unit, select( 2, ... ) )
+        end
     end
 end
 Hekili.FeignEvent = ns.FeignEvent
@@ -418,17 +517,69 @@ function ns.updateTalents()
         state.talent[ k ].enabled = false
     end
 
-    -- local specGroup = GetSpecialization()
+    -- Midnight: talent trees were rebuilt, so the legacy node IDs stored in
+    -- the { nodeID, spellID, ranks } registration tables no longer map to
+    -- live trait nodes, and GetTalentInfoByID no longer exists. Resolve
+    -- enabled talents from the active trait config (spell IDs of committed
+    -- ranks) and fall back to spell-known checks, which do not depend on
+    -- node IDs at all.
+    local traitSpells = {}
+
+    if C_Traits and C_ClassTalents then
+        local okConfig, configID = pcall( C_ClassTalents.GetActiveConfigID )
+
+        if okConfig and configID then
+            local okCfg, cfg = pcall( C_Traits.GetConfigInfo, configID )
+            local treeIDs = okCfg and type( cfg ) == "table" and cfg.treeIDs or nil
+
+            if type( treeIDs ) == "table" then
+                for _, treeID in ipairs( treeIDs ) do
+                    local okNodes, nodes = pcall( C_Traits.GetTreeNodes, treeID )
+
+                    if okNodes and type( nodes ) == "table" then
+                        for _, nodeID in ipairs( nodes ) do
+                            local okNode, node = pcall( C_Traits.GetNodeInfo, configID, nodeID )
+
+                            if okNode and type( node ) == "table" then
+                                local rank = node.currentRank
+                                if type( rank ) ~= "number" or not ns.Accessible( rank ) then rank = node.activeRank end
+                                if type( rank ) ~= "number" or not ns.Accessible( rank ) then rank = node.ranksPurchased end
+
+                                if type( rank ) == "number" and rank > 0 then
+                                    local entries = node.entryIDsWithCommittedRanks
+                                    if type( entries ) ~= "table" or #entries == 0 then entries = node.entryIDs end
+
+                                    if type( entries ) == "table" then
+                                        for _, entryID in ipairs( entries ) do
+                                            local okEntry, entry = pcall( C_Traits.GetEntryInfo, configID, entryID )
+
+                                            if okEntry and type( entry ) == "table" and entry.definitionID then
+                                                local okDef, def = pcall( C_Traits.GetDefinitionInfo, entry.definitionID )
+
+                                                if okDef and type( def ) == "table" and type( def.spellID ) == "number" and ns.Accessible( def.spellID ) then
+                                                    traitSpells[ def.spellID ] = true
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
 
     for k, v in pairs( class.talents ) do
-        local _, name, _, enabled, _, sID, _, _, _, _, known = GetTalentInfoByID( v, 1 )
+        local spellID = type( v ) == "table" and v[ 2 ] or v
+        local enabled = false
 
-        if not name then
-            -- We probably used a spellID.
-            enabled = IsPlayerSpell( v )
+        if type( spellID ) == "number" then
+            enabled = traitSpells[ spellID ] == true
+                or state.IsPlayerSpell( spellID ) == true
+                or state.IsSpellKnownOrOverridesKnown( spellID ) == true
         end
-
-        enabled = enabled or known
 
         if rawget( state.talent, k ) then
             state.talent[ k ].enabled = enabled
@@ -441,14 +592,23 @@ function ns.updateTalents()
         state.pvptalent[ k ]._enabled = false
     end
 
-    for k, v in pairs( class.pvptalents ) do
-        local _, name, _, enabled, _, sID, _, _, _, known = GetPvpTalentInfoByID( v, 1 )
+    local GetPvpTalentInfoByID = C_SpecializationInfo and C_SpecializationInfo.GetPvpTalentInfoByID
 
-        if not name then
-            enabled = IsPlayerSpell( v )
+    for k, v in pairs( class.pvptalents ) do
+        local enabled = false
+
+        if type( GetPvpTalentInfoByID ) == "function" and type( v ) == "number" then
+            local ok, name, _, pvpEnabled, _, _, _, _, _, known = pcall( GetPvpTalentInfoByID, v, 1 )
+
+            if ok then
+                enabled = pvpEnabled or known or false
+                if not name then enabled = state.IsPlayerSpell( v ) == true end
+            end
+        elseif type( v ) == "number" then
+            enabled = state.IsPlayerSpell( v ) == true
         end
 
-        enabled = enabled or known
+        enabled = enabled or false
 
         if rawget( state.pvptalent, k ) then
             state.pvptalent[ k ]._enabled = enabled
@@ -994,7 +1154,8 @@ do
         end
 
         Hekili:UpdateUseItems()
-        state.swings.mh_speed, state.swings.oh_speed = UnitAttackSpeed( "player" )
+        local mh, oh = UnitAttackSpeed( "player" )
+state.swings.mh_speed, state.swings.oh_speed = ns.SecretOr( mh, 0 ), ns.SecretOr( oh, 0 )
     end
 
     RegisterEvent( "PLAYER_EQUIPMENT_CHANGED", QueueUpdate )
@@ -1095,6 +1256,10 @@ RegisterEvent( "PLAYER_REGEN_ENABLED", function ()
 
     Hekili:ReleaseHolds( true )
     Hekili:UpdateDisplayVisibility()
+
+    -- Combat-restricted event registrations that were attempted during
+    -- lockdown are safe to retry now.
+    if ns.FlushRegistrations then ns.FlushRegistrations() end
 end )
 
 
@@ -1213,8 +1378,13 @@ end
 local lowLevelWarned = false
 local noClassWarned = false
 -- Change here every expansion to automatically warn low-level users.
-local minimumLevel = 71
-local expansionName = "The War Within"
+local minimumLevel = 81
+local expansionName = "Midnight"
+
+-- Pending cast info from UNIT_SPELLCAST_SENT, used to attribute the matching
+-- SUCCEEDED when combat hides the spell ID. Kept outside `state` because the
+-- state table is reset between updates and rejects unknown keys.
+local pendingCast
 
 -- Need to make caching system.
 RegisterUnitEvent( "UNIT_SPELLCAST_SUCCEEDED", "player", "target", function( event, unit, _, spellID )
@@ -1227,11 +1397,49 @@ RegisterUnitEvent( "UNIT_SPELLCAST_SUCCEEDED", "player", "target", function( eve
     end
 
     if unit == "player" then
-        local ability = class.abilities[ spellID ]
+        -- spellID may be secret in restricted content; never index with it.
+        spellID = ns.SecretOr( spellID, nil )
+        local ability = spellID and class.abilities[ spellID ]
+        local pending = pendingCast
+
+        -- Expire a stale SENT record (terminal event never arrived).
+        if pending and ( GetTime() - ( pending.time or 0 ) ) > 10 then
+            pending = nil
+        end
+
+        if not ability and Hekili.IsMidnight() and pending then
+            -- Secret spell ID in combat: attribute the cast to what was
+            -- displayed when it started (the player pressed what we showed).
+            ability = pending.key and class.abilities[ pending.key ] or nil
+        end
+
+        pendingCast = nil
 
         if ability then
             Hekili:ForceUpdate( event )
             if state.holds[ ability.key ] then Hekili:RemoveHold( ability.key, true ) end
+
+            -- Midnight: the combat log is not accessible to addons, so the
+            -- CLEU handler can no longer record casts. Mirror its cast
+            -- bookkeeping here so the rotation advances after each cast.
+            if Hekili.IsMidnight() then
+                state:RemoveSpellEvent( ability.key, true, "CAST_FINISH" )
+                state:AddToHistory( ability.key, UnitGUID( "target" ) )
+
+                -- Keep the resource shadow honest even when the client hides
+                -- power values: apply the cast's cost to the estimate.
+                if type( ns.spendResources ) == "function" then
+                    pcall( ns.spendResources, ability.key )
+                end
+
+                if ability.gcd ~= "off" then
+                    state.gcd.lastStart = GetTime()
+                end
+            end
+        elseif Hekili.IsMidnight() then
+            -- Unknown but real cast: it still consumed the GCD, so keep the
+            -- rotation clock honest even when we cannot name the spell.
+            state.gcd.lastStart = GetTime()
         end
     end
 end )
@@ -1313,6 +1521,8 @@ end )
 
 
 RegisterUnitEvent( "UNIT_SPELLCAST_STOP", "player", nil, function( event, unit, cast, spellID )
+    pendingCast = nil
+
     local ability = class.abilities[ spellID ]
     if not ability then return end
 
@@ -1368,6 +1578,26 @@ end )
 -- TODO:  This should be changed to stash this information and then commit it on next UNIT_SPELLCAST_START or UNIT_SPELLCAST_SUCCEEDED.
 RegisterEvent( "UNIT_SPELLCAST_SENT", function ( event, unit, target_name, castID, spellID )
     Hekili:ForceUpdate( event )
+
+    -- Midnight: spell IDs and cast GUIDs can be secret in restricted
+    -- content. Remember what was displayed when the cast began so the
+    -- matching SUCCEEDED can still be attributed (see the unit handler).
+    if unit == nil or unit == "player" then
+        local readableID = ns.SecretOr( spellID, nil )
+        local ability = readableID and class.abilities[ readableID ]
+
+        local displays = Hekili.DisplayPool
+        local primary = type( displays ) == "table" and displays.Primary
+        local recs = primary and primary.Recommendations
+        local suggested = recs and recs[ 1 ] and recs[ 1 ].actionName
+
+        pendingCast = {
+            guid = ns.Accessible( castID ) and castID or nil,
+            key = ability and ability.key or suggested,
+            secret = readableID == nil,
+            time = GetTime(),
+        }
+    end
 
     if target_name and UnitGUID( target_name ) then
         state.cast_target = UnitGUID( target_name )
@@ -1449,6 +1679,8 @@ local function UNIT_POWER_FREQUENT( event, unit, power )
 
     local newPower = UnitPower( "player", Enum.PowerType[ power ] )
 
+    if not ns.Accessible( newPower ) then return end
+
     if lastPower[ power ] and newPower < lastPower[ power ] then
         Hekili:ForceUpdate( event, true )
     end
@@ -1503,22 +1735,47 @@ do
     local GetAuraDataByAuraInstanceID = C_UnitAuras.GetAuraDataByAuraInstanceID
     local ForEachAura = AuraUtil.ForEachAura
 
+    local function SecretFlag( v )
+        return ns.Accessible( v ) and v == true
+    end
+
     local function StoreInstanceInfo( aura )
-        local id = aura.spellId
+        if not ns.Accessible( aura.auraInstanceID ) then return end
+
+        local id = ns.SecretOr( aura.spellId, -1 )
         local model = class.auras[ id ]
 
-        instanceDB[ aura.auraInstanceID ] = aura.isBossAura or aura.isStealable or model and ( model.shared or model.used and aura.isFromPlayerOrPlayerPet )
+        instanceDB[ aura.auraInstanceID ] = SecretFlag( aura.isBossAura ) or SecretFlag( aura.isStealable ) or model and ( model.shared or model.used and SecretFlag( aura.isFromPlayerOrPlayerPet ) )
+    end
+
+    local function SafeForEachAura( unit, filter, fn )
+        -- AuraUtil.ForEachAura hard-errors with "Auras cannot be accessed
+        -- when secret" while the unit's auras are restricted, and the sample
+        -- read itself raises the same error; guard both.
+        local ok, sample = pcall( C_UnitAuras.GetAuraDataByIndex, unit, 1, filter )
+        if not ok then return end
+        if sample and not ns.Accessible( sample.expirationTime ) then return end
+        pcall( ForEachAura, unit, filter, nil, fn, true )
     end
 
     RegisterUnitEvent( "UNIT_AURA", "player", "target", function( event, unit, data )
         local isPlayer = ( unit == "player" )
         instanceDB = isPlayer and playerInstances or targetInstances
 
+        if type( data ) ~= "table" or not ns.Accessible( data.isFullUpdate ) then
+            -- Midnight hands secret update-info payloads in restricted
+            -- combat; skip instance bookkeeping and let the state scrape
+            -- auras on its next snapshot instead.
+            state[ unit ].updated = true
+            Hekili:ForceUpdate( "UNIT_AURA_FULL", true )
+            return
+        end
+
         if data.isFullUpdate then
             wipe( instanceDB )
 
-            ForEachAura( unit, "HELPFUL", nil, StoreInstanceInfo, true )
-            ForEachAura( unit, "HARMFUL", nil, StoreInstanceInfo, true )
+            SafeForEachAura( unit, "HELPFUL", StoreInstanceInfo )
+            SafeForEachAura( unit, "HARMFUL", StoreInstanceInfo )
 
             state[ unit ].updated = true
             Hekili:ForceUpdate( "UNIT_AURA_FULL", true )
@@ -1527,13 +1784,13 @@ do
 
         local forceUpdateNeeded = false
 
-        if data.addedAuras and #data.addedAuras > 0 then
+        if data.addedAuras and ns.Accessible( data.addedAuras ) and #data.addedAuras > 0 then
             for _, aura in ipairs( data.addedAuras ) do
-                local id = aura.spellId
+                local id = ns.SecretOr( aura.spellId, -1 )
                 local model = class.auras[ id ]
 
-                local ofConcern = aura.isBossAura or aura.isStealable or model and ( model.shared or model.used and aura.isFromPlayerOrPlayerPet )
-                instanceDB[ aura.auraInstanceID ] = ofConcern
+                local ofConcern = SecretFlag( aura.isBossAura ) or SecretFlag( aura.isStealable ) or model and ( model.shared or model.used and SecretFlag( aura.isFromPlayerOrPlayerPet ) )
+                if ns.Accessible( aura.auraInstanceID ) then instanceDB[ aura.auraInstanceID ] = ofConcern end
 
                 if ofConcern then
                     forceUpdateNeeded = true
@@ -1541,17 +1798,18 @@ do
             end
         end
 
-        if data.updatedAuraInstanceIDs and #data.updatedAuraInstanceIDs > 0 then
+        if data.updatedAuraInstanceIDs and ns.Accessible( data.updatedAuraInstanceIDs ) and #data.updatedAuraInstanceIDs > 0 then
             for _, instance in ipairs( data.updatedAuraInstanceIDs ) do
-                local aura = GetAuraDataByAuraInstanceID( unit, instance )
+                local okAura, aura = pcall( GetAuraDataByAuraInstanceID, unit, instance )
+                if not okAura then aura = nil end
                 local ofConcern = false
 
                 if aura then
-                    local id = aura.spellId
+                    local id = ns.SecretOr( aura.spellId, -1 )
                     local model = class.auras[ id ]
 
-                    ofConcern = aura.isBossAura or aura.isStealable or model and ( model.shared or model.used and aura.isFromPlayerOrPlayerPet )
-                    instanceDB[ instance ] = ofConcern
+                    ofConcern = SecretFlag( aura.isBossAura ) or SecretFlag( aura.isStealable ) or model and ( model.shared or model.used and SecretFlag( aura.isFromPlayerOrPlayerPet ) )
+                    if ns.Accessible( instance ) then instanceDB[ instance ] = ofConcern end
                 end
 
                 if ofConcern then
@@ -1560,10 +1818,12 @@ do
             end
         end
 
-        if data.removedAuraInstanceIDs and #data.removedAuraInstanceIDs > 0 then
+        if data.removedAuraInstanceIDs and ns.Accessible( data.removedAuraInstanceIDs ) and #data.removedAuraInstanceIDs > 0 then
             for _, instance in ipairs( data.removedAuraInstanceIDs ) do
-                if instanceDB[ instance ] then forceUpdateNeeded = true end
-                instanceDB[ instance ] = nil
+                if ns.Accessible( instance ) then
+                    if instanceDB[ instance ] then forceUpdateNeeded = true end
+                    instanceDB[ instance ] = nil
+                end
             end
         end
 
@@ -1577,8 +1837,8 @@ do
         wipe( instanceDB )
 
         if UnitExists( "target" ) then
-            ForEachAura( "target", "HELPFUL", nil, StoreInstanceInfo, true )
-            ForEachAura( "target", "HARMFUL", nil, StoreInstanceInfo, true )
+            SafeForEachAura( "target", "HELPFUL", StoreInstanceInfo )
+            SafeForEachAura( "target", "HARMFUL", StoreInstanceInfo )
         end
 
         state.target.updated = true
@@ -1709,6 +1969,8 @@ end
 local function CLEU_HANDLER( event, timestamp, subtype, hideCaster, sourceGUID, sourceName, sourceFlags, sourceRaidFlags, destGUID, destName, destFlags, destRaidFlags, spellID, spellName, school, amount, interrupt, a, b, c, d, offhand, multistrike, ... )
     -- This is used by both RegisterCombatLogEvent( x ) and RegisterHook( "COMBAT_LOG_EVENT_UNFILTERED", x ).
     ns.callHook( "COMBAT_LOG_EVENT_UNFILTERED", timestamp, subtype, hideCaster, sourceGUID, sourceName, sourceFlags, sourceRaidFlags, destGUID, destName, destFlags, destRaidFlags, spellID, spellName, school, amount, interrupt, a, b, c, d, offhand, multistrike, ... )
+
+    if not ns.Accessible( amount ) then amount = 0 end
 
     if death_events[ subtype ] then
         if ns.isTarget( destGUID ) then
@@ -1921,7 +2183,7 @@ local function CLEU_HANDLER( event, timestamp, subtype, hideCaster, sourceGUID, 
                 end
             end
 
-            state.gcd.lastStart = max( state.gcd.lastStart, ( GetSpellCooldown( 61304 ) ) )
+            state.gcd.lastStart = max( state.gcd.lastStart, ns.SecretOr( GetSpellCooldown( 61304 ), 0 ) )
             -- if subtype ~= "SPELL_DAMAGE" then Hekili:ForceUpdate( subtype, true ) end
         end
     end
@@ -1936,12 +2198,12 @@ local function CLEU_HANDLER( event, timestamp, subtype, hideCaster, sourceGUID, 
 
         if offhand and time > sw.oh_actual and sw.oh_speed then
             sw.oh_actual = time
-            sw.oh_speed = select( 2, UnitAttackSpeed( 'player' ) ) or sw.oh_speed
+            sw.oh_speed = ns.SecretOr( select( 2, UnitAttackSpeed( 'player' ) ), sw.oh_speed )
             sw.oh_projected = sw.oh_actual + sw.oh_speed
 
         elseif not offhand and time > sw.mh_actual then
             sw.mh_actual = time
-            sw.mh_speed = UnitAttackSpeed( 'player' ) or sw.mh_speed
+            sw.mh_speed = ns.SecretOr( UnitAttackSpeed( 'player' ), sw.mh_speed )
             sw.mh_projected = sw.mh_actual + sw.mh_speed
 
         end
@@ -2018,7 +2280,7 @@ RegisterEvent( "COMBAT_LOG_EVENT_UNFILTERED", function ( event ) CLEU_HANDLER( e
 
 do
     local function UNIT_COMBAT( event, unit, action, _, amount )
-        if amount > 0 and action == 'HEAL' then
+        if amount ~= nil and ns.Accessible( amount ) and amount > 0 and action == 'HEAL' then
             ns.storeHealing( GetTime(), amount )
         end
     end

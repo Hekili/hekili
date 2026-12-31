@@ -1,4 +1,4 @@
-## Interface: 110205
+## Interface: 120001, 120100, 120105, 120107
 ## Version: @project-version@
 ## Title: Hekili
 ## Author: Hekili
@@ -40,49 +40,50 @@ Shadowlands\Legendaries.lua
 Dragonflight\Items.lua
 Dragonflight\Classes.lua
 
-TheWarWithin\Items.lua
+Midnight\Items.lua
 
-TheWarWithin\Classes.lua
-TheWarWithin\DeathKnightBlood.lua
-TheWarWithin\DeathKnightFrost.lua
-TheWarWithin\DeathKnightUnholy.lua
-TheWarWithin\DemonHunterHavoc.lua
-TheWarWithin\DemonHunterVengeance.lua
-TheWarWithin\DruidBalance.lua
-TheWarWithin\DruidFeral.lua
-TheWarWithin\DruidGuardian.lua
-TheWarWithin\DruidRestoration.lua
-TheWarWithin\EvokerDevastation.lua
-TheWarWithin\EvokerPreservation.lua
-TheWarWithin\EvokerAugmentation.lua
-TheWarWithin\HunterBeastMastery.lua
-TheWarWithin\HunterMarksmanship.lua
-TheWarWithin\HunterSurvival.lua
-TheWarWithin\MageArcane.lua
-TheWarWithin\MageFire.lua
-TheWarWithin\MageFrost.lua
-TheWarWithin\MonkBrewmaster.lua
-TheWarWithin\MonkMistweaver.lua
-TheWarWithin\MonkWindwalker.lua
-TheWarWithin\PaladinHoly.lua
-TheWarWithin\PaladinProtection.lua
-TheWarWithin\PaladinRetribution.lua
-TheWarWithin\PriestDiscipline.lua
-TheWarWithin\PriestHoly.lua
-TheWarWithin\PriestShadow.lua
-TheWarWithin\RogueAssassination.lua
-TheWarWithin\RogueOutlaw.lua
-TheWarWithin\RogueSubtlety.lua
-TheWarWithin\ShamanElemental.lua
-TheWarWithin\ShamanEnhancement.lua
-TheWarWithin\ShamanRestoration.lua
-TheWarWithin\WarlockAffliction.lua
-TheWarWithin\WarlockDemonology.lua
-TheWarWithin\WarlockDestruction.lua
-TheWarWithin\Warrior\ReflectableSpells.lua
-TheWarWithin\WarriorArms.lua
-TheWarWithin\WarriorFury.lua
-TheWarWithin\WarriorProtection.lua
+Midnight\Classes.lua
+Midnight\DeathKnightBlood.lua
+Midnight\DeathKnightFrost.lua
+Midnight\DeathKnightUnholy.lua
+Midnight\DemonHunterHavoc.lua
+Midnight\DemonHunterVengeance.lua
+Midnight\DemonHunterDevourer.lua
+Midnight\DruidBalance.lua
+Midnight\DruidFeral.lua
+Midnight\DruidGuardian.lua
+Midnight\DruidRestoration.lua
+Midnight\EvokerDevastation.lua
+Midnight\EvokerPreservation.lua
+Midnight\EvokerAugmentation.lua
+Midnight\HunterBeastMastery.lua
+Midnight\HunterMarksmanship.lua
+Midnight\HunterSurvival.lua
+Midnight\MageArcane.lua
+Midnight\MageFire.lua
+Midnight\MageFrost.lua
+Midnight\MonkBrewmaster.lua
+Midnight\MonkMistweaver.lua
+Midnight\MonkWindwalker.lua
+Midnight\PaladinHoly.lua
+Midnight\PaladinProtection.lua
+Midnight\PaladinRetribution.lua
+Midnight\PriestDiscipline.lua
+Midnight\PriestHoly.lua
+Midnight\PriestShadow.lua
+Midnight\RogueAssassination.lua
+Midnight\RogueOutlaw.lua
+Midnight\RogueSubtlety.lua
+Midnight\ShamanElemental.lua
+Midnight\ShamanEnhancement.lua
+Midnight\ShamanRestoration.lua
+Midnight\WarlockAffliction.lua
+Midnight\WarlockDemonology.lua
+Midnight\WarlockDestruction.lua
+Midnight\Warrior\ReflectableSpells.lua
+Midnight\WarriorArms.lua
+Midnight\WarriorFury.lua
+Midnight\WarriorProtection.lua
 
 Targets.lua
 Options\DevTools.lua

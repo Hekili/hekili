@@ -892,6 +892,11 @@ do
     function scripts:EmulateSyntax( p, numeric )
         if not p or type( p ) ~= "string" then return p end
 
+        -- SimC uses numeric indices like apex.3 or trinket.1; Lua needs
+        -- bracket syntax. Only identifier-dot-number is converted, so
+        -- decimal literals such as 2.5 are untouched.
+        p = p:gsub( "([%a_][%w_]*)%.(%d+)", "%1[%2]" )
+
         insert( tree, p )
 
         if esDepth == 0 then
@@ -1378,7 +1383,9 @@ local function generateDebugPrint( node, condition, header, isRecheck )
             argn = argn + 1
             seen[ token ] = "arg" .. argn
 
-            generateDebug = format( debugArgTemplate, generateDebug, argn, token )
+            -- apex.3 is SimC syntax; Lua needs apex[3] for the debug expression.
+            local debugToken = token:gsub( "([%a_][%w_]*)%.(%d+)", "%1[%2]" )
+            generateDebug = format( debugArgTemplate, generateDebug, argn, debugToken )
         end
 
         if not formatArgs then
